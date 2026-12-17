@@ -1,0 +1,247 @@
+// Parts shared by the account switcher screens and sheets (Paper page "Accounts - switcher and Add
+// account", draft 2026-12-08): the letter tile, the gradient outline of the Profile tab pill, the
+// account row of the sheet and of Manage, the close button of a sheet.
+import React, {useRef, useState} from 'react';
+import {Image, Pressable, StyleSheet, View} from 'react-native';
+import {Text, useStacked} from '../components/Text';
+import {useSelector} from 'react-redux';
+import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import Icon from '../components/Icon';
+import {OUTLINE_GRADIENT, colors, fonts, type} from '../theme/tokens';
+import {RIPPLE, pressedStyle, rippleClip} from '../components/press';
+import {useProfileLook} from '../state/profileLook';
+import {profileShown} from './accountList';
+
+// The Figma stroke of the open account: blue on the left to green on the right (brand stops).
+const OUTLINE_STOPS = OUTLINE_GRADIENT;
+
+// A 1.5 px gradient outline over its parent. radius: the parent's corner radius.
+export function GradientOutline({radius, width = 1.5}) {
+  const [size, setSize] = useState(null);
+  return (
+    <View
+      pointerEvents="none"
+      style={StyleSheet.absoluteFill}
+      onLayout={e => setSize(e.nativeEvent.layout)}>
+      {size ? (
+        <Svg width={size.width} height={size.height}>
+          <Defs>
+            <LinearGradient id="accountOutline" x1="0" y1="0" x2="1" y2="0">
+              {OUTLINE_STOPS.map((c, i) => (
+                <Stop key={c} offset={String(i / (OUTLINE_STOPS.length - 1))} stopColor={c} />
+              ))}
+            </LinearGradient>
+          </Defs>
+          <Rect
+            x={width / 2}
+            y={width / 2}
+            width={Math.max(0, size.width - width)}
+            height={Math.max(0, size.height - width)}
+            rx={Math.max(0, radius - width / 2)}
+            fill="none"
+            stroke="url(#accountOutline)"
+            strokeWidth={width}
+          />
+        </Svg>
+      ) : null}
+    </View>
+  );
+}
+
+// PLACEHOLDER photo (Max, 2026-12-15): a grey dithered figure, so it is clear that it is not a
+// real photo. uri: the photo the user chose on Customize your profile (state/profileLook.js); it
+// replaces the placeholder. Hidden from screen readers: the name next to it carries the information.
+const FACE = require('../assets/profile/placeholderFace.png');
+const FACE_SMALL = require('../assets/profile/placeholderFaceSmall.png');
+
+export function ProfilePhoto({size = 40, style, uri = null}) {
+  if (uri) {
+    return (
+      <Image
+        source={{uri}}
+        style={[{width: size, height: size, borderRadius: size / 2}, style]}
+        resizeMode="cover"
+        accessibilityIgnoresInvertColors
+        accessible={false}
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        testID="profile-photo"
+      />
+    );
+  }
+  return (
+    <Image
+      source={size >= 64 ? FACE : FACE_SMALL}
+      style={[{width: size, height: size, borderRadius: size / 2}, style]}
+      resizeMode="cover"
+      accessibilityIgnoresInvertColors
+      accessible={false}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      testID="profile-photo-placeholder"
+    />
+  );
+}
+
+// The profile icon: an emoji on a coloured circle (Figma "Social"). icon: {emoji, color}.
+export function ProfileIcon({icon, size = 32}) {
+  if (!icon) return null;
+  return (
+    <View
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={{width: size, height: size, borderRadius: size / 2, backgroundColor: icon.color, alignItems: 'center', justifyContent: 'center'}}>
+      {/* a11y-reason: the icon is a picture in a fixed circle; the profile name carries the information. */}
+      <Text style={{fontSize: Math.round(size * 0.6), lineHeight: Math.round(size * 0.8), textAlign: 'center'}} maxFontSizeMultiplier={1} accessible={false} accessibilityElementsHidden importantForAccessibility="no">
+        {icon.emoji}
+      </Text>
+    </View>
+  );
+}
+
+// The name of the open account. While a switch runs there is no open account for a moment: then
+// the last name stays (avatar, pill and tab letter), never "?" or an empty pill (QA D6).
+export function useShownAccountName() {
+  const id = useSelector(state => state.authentication.activeAccount?.id);
+  const last = useRef('');
+  if (typeof id === 'string' && id.length > 0) last.current = id;
+  return id ?? last.current;
+}
+
+// The shown name, icon and photo of the open account (accounts/accountList.js profileShown): the
+// look the user chose, else the stored name and the placeholders.
+// While a switch runs (no open account for a moment) the last one stays, as useShownAccountName.
+export function useShownProfile() {
+  const id = useShownAccountName();
+  const hash = useSelector(state => state.authentication.activeAccount?.accountHash);
+  const last = useRef(null);
+  if (typeof hash === 'string' && hash.length > 0) last.current = hash;
+  const accountHash = hash ?? last.current;
+  const look = useProfileLook(accountHash);
+  return profileShown({id, accountHash}, look);
+}
+
+// The letter of an account in a grey circle (row 32, avatar 124, tab 24).
+export function AccountTile({initial, size = 32, active = false, style}) {
+  const fontSize = size >= 100 ? 56 : size >= 32 ? 14 : 11;
+  return (
+    <View
+      // The letter is a picture: screen readers hear the account name next to it, not "A".
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={[
+        styles.tile,
+        {width: size, height: size, borderRadius: size / 2},
+        active && styles.tileActive,
+        style,
+      ]}>
+      {/* a11y-reason: the letter is a picture of the account in a fixed circle; the account name
+          next to it (or the tab label) carries the information and follows the system text size. */}
+      <Text
+        style={{fontFamily: fonts.semibold, fontSize, lineHeight: Math.round(fontSize * 1.2), color: colors.text}}
+        maxFontSizeMultiplier={1}>
+        {initial}
+      </Text>
+    </View>
+  );
+}
+
+// One account: tile, name, Valu ID or short address, "Not backed up" (sheet only), and at the
+// right a check (open account), a shield (not backed up) or `trailing`. row.notes: more short
+// lines under the second line (the cloud backup list). trailingControls: `trailing` holds its own
+// buttons (Manage profiles), so the texts, not the whole row, are one screen reader element (an
+// element inside an accessible view cannot be reached).
+// Large system text (components/Text.js, STACK_SCALE): own buttons in `trailing` go to a line of their
+// own under the name, so the name column keeps its width (accessibility rule 6).
+export function AccountRow({row, onPress, onLongPress, leading, trailing, trailingControls = false, showBackup = true, disabled, testID, style}) {
+  const notes = row.notes ?? [];
+  const below = useStacked() && trailingControls && trailing;
+  const label = [
+    row.name,
+    row.line,
+    ...notes,
+    row.open ? 'open' : null,
+    showBackup && row.notBackedUp ? 'Not backed up' : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const Body = (
+    <>
+      {leading ?? <AccountTile initial={row.initial} size={32} />}
+      <View style={styles.texts} accessible={trailingControls} accessibilityLabel={trailingControls ? label : undefined}>
+        <Text style={[type.label, styles.name]} numberOfLines={1}>
+          {row.name}
+        </Text>
+        {row.line || (showBackup && row.notBackedUp) ? (
+          <Text style={[type.caption, styles.line]} numberOfLines={1}>
+            {row.line ? row.line : null}
+            {row.line && showBackup && row.notBackedUp ? '  ' : null}
+            {showBackup && row.notBackedUp ? <Text style={styles.warn}>Not backed up</Text> : null}
+          </Text>
+        ) : null}
+        {notes.map(note => (
+          <Text key={note} style={[type.caption, styles.line]} numberOfLines={2}>
+            {note}
+          </Text>
+        ))}
+      </View>
+      {below ? (
+        <View style={styles.trailingBelow}>{trailing}</View>
+      ) : trailing ??
+        (row.open ? (
+          <Icon name="checkDisc" />
+        ) : showBackup && row.notBackedUp ? (
+          <Icon name="shieldSmall" size={22} />
+        ) : null)}
+    </>
+  );
+  if (!onPress && !onLongPress) {
+    return (
+      <View style={[styles.row, below && styles.rowWrap, style]} testID={testID} accessible={!trailingControls} accessibilityLabel={trailingControls ? undefined : label}>
+        {Body}
+      </View>
+    );
+  }
+  return (
+    <Pressable
+      onPress={onPress}
+      onLongPress={onLongPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{selected: !!row.open, disabled: !!disabled}}
+      testID={testID}
+      android_ripple={RIPPLE}
+      style={({pressed}) => [rippleClip, styles.row, below && styles.rowWrap, style, pressedStyle(pressed, styles.pressed)]}>
+      {Body}
+    </Pressable>
+  );
+}
+
+export const ROW_RADIUS = 24;
+
+const styles = StyleSheet.create({
+  tile: {backgroundColor: colors.surfaceRaised, alignItems: 'center', justifyContent: 'center'},
+  tileActive: {borderWidth: 1, borderColor: colors.accent},
+  row: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 7,
+    paddingLeft: 8,
+    paddingRight: 12,
+    borderRadius: ROW_RADIUS,
+    backgroundColor: colors.surfaceCard,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  texts: {flex: 1, gap: 2},
+  rowWrap: {flexWrap: 'wrap'},
+  // A line of its own (the row wraps), the buttons at its right end.
+  trailingBelow: {flexBasis: '100%', flexDirection: 'row', justifyContent: 'flex-end'},
+  name: {color: colors.text},
+  line: {color: colors.textSecondary},
+  warn: {color: colors.highlight},
+  pressed: {opacity: 0.8},
+});

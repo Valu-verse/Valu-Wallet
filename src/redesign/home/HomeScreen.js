@@ -1,0 +1,632 @@
+// New Home (R16, with the team's Crypto "Total Balance" block from Paper p-1-0).
+// No welcome card (Max, 2026-12-17): the balance of this wallet (off for now, SHOW_BALANCES), from
+// the same redux data and refresh calls as the old Home. Activity shows how this wallet was made.
+// Backup (Paper p-5-0): the first funds open a sheet one time; after "Later" a card stays on top
+// of Home until the backup is done. Neither blocks the wallet.
+// Identity check (design A3): one row in the same card slot, one thing at a time, the backup card
+// first. A tap opens the identity sheet (graphic, text, the action of the state). The status is read
+// when Home gets focus and when the app comes back to the front (no timer), and from Valu only for a
+// profile that pressed Verify now (useIdentityCheck; else the state is local).
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {AppState, Image, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {Text} from '../components/Text';
+import {useFocusEffect} from '@react-navigation/native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import {useDispatch, useSelector, useStore} from 'react-redux';
+import {formatCurrency} from 'react-native-format-currency';
+import {useObjectSelector} from '../../hooks/useObjectSelector';
+import {conditionallyUpdateWallets} from '../../actions/actionDispatchers';
+import {API_GET_BALANCES, API_GET_FIATPRICE, API_GET_INFO} from '../../utils/constants/intervalConstants';
+import {USD} from '../../utils/constants/currencies';
+import {extractLedgerData} from '../../utils/ledger/extractLedgerData';
+import GlassSurface from '../components/GlassSurface';
+import Icon from '../components/Icon';
+import ValuButton, {TextLink} from '../components/ValuButton';
+import Sheet, {BackdropSourceContext} from '../components/Sheet';
+import {formatCrypto, formatFiat, rateFor, summarizeBalances} from '../logic/balances';
+import {assetPresentation} from '../logic/assetPresentation';
+import {CoinAvatar} from '../money/parts';
+import {readWelcome, timeAgo} from '../state/welcomeState';
+import {backupPrompt, markFundsSheetShown, readBackup} from '../state/backupState';
+import {colors, type} from '../theme/tokens';
+import {TAB_BAR_CLEARANCE} from './tabBarMetrics';
+import {AFTER_DISMISS, useAfterDismiss} from '../components/useAfterDismiss';
+import {DEMO_ACTIVITY, DEMO_HOME} from './demoHome';
+import ActivityList, {HOME_ACTIVITY_MAX} from './ActivityList';
+import {HEX_BACKGROUND} from './homeArt';
+import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import {HomeRequests, useCredentialActivity} from '../credentials/HomeRequests';
+import {useOpenRequests} from '../credentials/credentialRequests';
+import {RIPPLE_ICON} from '../components/press';
+import {useIdentityCheck} from '../credentials/useIdentityCheck';
+import {useHumanPassOffer} from '../credentials/useHumanPassOffer';
+import {IDENTITY} from '../credentials/proofOfPersonhoodStatus';
+import {homeSlotFor, identityRowFor} from '../credentials/identityRow';
+import PassFan from '../credentials/PassFan';
+import IdentityRow from './IdentityRow';
+import {useIdentityPreview} from '../credentials/identityPreview';
+import {dismissIdentityCard, readIdentityDismissed} from '../state/identityState';
+import {useValuIdRecheck} from '../state/valuIdClaim';
+import {useProfileLook, writeValuId} from '../state/profileLook';
+import {VALU_ID_ROW, homeValuIdRow, markValuIdSeen, valuIdActivityRow, valuIdToMarkSeen} from '../credentials/valuIdRow';
+import ValuIdHex from '../credentials/ValuIdHex';
+import {breakableId} from '../credentials/breakableId';
+
+const IS_ANDROID = Platform.OS === 'android';
+// false: Home shows no balance and no currency list (Max, 2026-11-26: not in the demo video). The
+// code stays; set true to show them again.
+const SHOW_BALANCES = false;
+
+function HeaderButton({icon, label, onPress, testID}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={4}
+      testID={testID}
+      android_ripple={RIPPLE_ICON}>
+      <GlassSurface style={styles.headerButton}>
+        <Icon name={icon} />
+      </GlassSurface>
+    </Pressable>
+  );
+}
+
+const ACTIVITY_COPY = {
+  created: {title: 'Profile created', body: 'On this phone'},
+  imported: {title: 'Profile imported', body: 'On this phone'},
+};
+// Paper round 9 (Backup 09): one row for both ways (words or chip). Real state, not demo content.
+const BACKUP_ROW = {title: 'Profile backup', body: 'You backed up your profile'};
+// button (optional): the main action. link (optional): a text action under it.
+function HomeCard({icon, title, body, button, onPress, link, onLink, testID}) {
+  return (
+    <View style={styles.card} testID={testID}>
+      <View style={{gap: 16}}>
+        <Icon name={icon} size={48} />
+        <View style={{gap: 16}}>
+          <Text style={[type.titleCard, styles.text]} accessibilityRole="header">
+            {title}
+          </Text>
+          <Text style={[type.body, styles.text]}>{body}</Text>
+        </View>
+      </View>
+      {button || link ? (
+        <View style={styles.cardActions}>
+          {button ? <ValuButton label={button} onPress={onPress} testID={`${testID}-button`} /> : null}
+          {link ? <TextLink label={link} onPress={onLink} testID={`${testID}-link`} /> : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+export default function HomeScreen({navigation}) {
+  // A free Valu ID still registering (the user left Welcome to ValuMe early): checked on the chain
+  // at app start and on each focus of Home until it is registered or failed (state/valuIdClaim.js).
+  // Its row (direction A, credentials/valuIdRow.js) sits above the identity check row.
+  useValuIdRecheck();
+  const insets = useSafeAreaInsets();
+  // One box for the picture and its fade: the same explicit size, clipped, so the fade covers all that is drawn.
+  const {width: screenWidth} = useWindowDimensions();
+  const hexSize = {width: screenWidth, height: Math.round(screenWidth / HEX_BACKGROUND.aspectRatio)};
+  const dispatch = useDispatch();
+  const store = useStore();
+  // How this wallet was made (the Activity row "Profile created"); undefined while loading.
+  const [welcome, setWelcome] = useState(undefined);
+  const [backup, setBackup] = useState(null);
+  const [fundsSheet, setFundsSheet] = useState(false);
+  const root = useRef(null);
+  const identity = useIdentityCheck({navigation});
+  const [identityHidden, setIdentityHidden] = useState([]);
+  const [identitySheet, setIdentitySheet] = useState(false);
+  // Verify now was pressed: from the tap until the check settles (the sheet closes, the token
+  // loads, the SDK screens run and close). Meanwhile the row does not open its sheet again and no
+  // other Home sheet opens (the SDK presents its own screens).
+  const [identityTapped, setIdentityTapped] = useState(false);
+  const identityStarting = identityTapped || identity.busy;
+
+  const accountHash = useSelector(state => state.authentication.activeAccount?.accountHash);
+  // The Valu ID row: the profile's ID record, and the time (Registering turns into Taking longer
+  // after 10 minutes, and the sheet says when the claim started).
+  const look = useProfileLook(accountHash);
+  const valuId = look?.valuId ?? null;
+  const [now, setNow] = useState(() => Date.now());
+  const valuPending = valuId?.status === 'claiming' || valuId?.status === 'registering';
+  useEffect(() => {
+    if (!valuPending) return undefined;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, [valuPending]);
+  // Home has focus (not under a pushed screen, not on another tab).
+  const [focused, setFocused] = useState(false);
+  // Auto-clear (Max, 2026-12-16): a ready ID is stored as seen the first time Home shows its row;
+  // the row stays for the rest of this visit (keptValu: its fqn) and is gone on the next.
+  const [keptValu, setKeptValu] = useState(null);
+  useFocusEffect(
+    useCallback(() => {
+      setFocused(true);
+      return () => {
+        setFocused(false);
+        setKeptValu(null);
+      };
+    }, []),
+  );
+  // No ID after Skip in onboarding: the row offers one (it opens Create a Valu@ address).
+  const valuRow = homeValuIdRow(look, now, keptValu);
+  // Shown = on the screen: the app in front, and no Home sheet or identity check screen over Home
+  // (Astra review: the first-funds sheet led to Backup and the row was gone unseen).
+  // In front: not in the background (an unknown state at start counts as in front).
+  const [appActive, setAppActive] = useState(() => AppState.currentState !== 'background');
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', next => setAppActive(next !== 'background'));
+    return () => sub.remove();
+  }, []);
+  const uncovered = appActive && !fundsSheet && !identitySheet && !identity.sheetProps.visible && !identityStarting;
+  const markSeen = valuIdToMarkSeen(valuRow, valuId, focused && uncovered);
+  useEffect(() => {
+    if (!markSeen || !accountHash) return;
+    setKeptValu(markSeen);
+    // A failed write shows the row again on the next visit (never hides it by mistake).
+    writeValuId(accountHash, markValuIdSeen(markSeen)).catch(() => {});
+  }, [markSeen, accountHash]);
+  const [valuSheet, setValuSheet] = useState(false);
+  const coins = useObjectSelector(state => state.coins.activeCoinsForUser);
+  const balances = useObjectSelector(state => extractLedgerData(state, 'balances', API_GET_BALANCES));
+  // All sub-wallets, not only the ones that started: a sub-wallet that failed has no balance, and
+  // Home then shows "—" for its coin instead of a sum that leaves it out.
+  const subWallets = useObjectSelector(state => state.coinMenus.allSubWallets);
+  const rates = useObjectSelector(state => state.ledger.rates);
+  const currency = useSelector(state => state.settings.generalWalletSettings.displayCurrency || USD);
+  const showBalance = useSelector(state => state.coins.showBalance);
+
+  useEffect(() => {
+    let alive = true;
+    if (accountHash) readWelcome(accountHash).then(w => alive && setWelcome(w));
+    return () => {
+      alive = false;
+    };
+  }, [accountHash]);
+
+  // The backup record changes in the backup flow: read it each time Home shows.
+  useFocusEffect(
+    useCallback(() => {
+      let alive = true;
+      if (accountHash) readBackup(accountHash).then(r => alive && setBackup(r));
+      return () => {
+        alive = false;
+      };
+    }, [accountHash]),
+  );
+
+  // S7: the HumanPass offer card (credentials/humanPassOffer.js), fetched at a Home focus.
+  const humanPass = useHumanPassOffer({state: identity.state, focused, active: appActive, reload: identity.reload});
+  // The HumanPass was accepted: the state reads as done at once (the proof is in the wallet, so the
+  // read is local, no Valu request).
+  useEffect(() => {
+    if (humanPass.hasPass && identity.state && identity.state !== IDENTITY.DONE) identity.reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [humanPass.hasPass, identity.state]);
+
+  // The identity check status: on focus (at most every 30 s) and when the app comes back to the
+  // front while Home is shown. No read once the proof is in the wallet.
+  const identityDone = identity.state === IDENTITY.DONE;
+  useFocusEffect(
+    useCallback(() => {
+      let alive = true;
+      if (accountHash) readIdentityDismissed(accountHash).then(d => alive && setIdentityHidden(d));
+      // A check run on another screen shows at once, also when the read below is skipped.
+      identity.applyKept();
+      if (!identityDone) identity.reload({minGap: 30000});
+      return () => {
+        alive = false;
+        identity.cancelReads();
+      };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [accountHash, identityDone]),
+  );
+  useEffect(() => {
+    if (identityDone) return undefined;
+    const sub = AppState.addEventListener('change', next => {
+      if (next === 'active' && navigation.isFocused?.() !== false) identity.reload({minGap: 5000});
+    });
+    return () => sub.remove();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [identityDone, navigation]);
+
+  // Same refresh as the old Home on focus: fiat price, balances and chain info for each coin.
+  useFocusEffect(
+    useCallback(() => {
+      const list = [API_GET_FIATPRICE, API_GET_BALANCES, API_GET_INFO].flatMap(updateId =>
+        (coins ?? []).map(coin => ({chainTicker: coin.id, updateId})),
+      );
+      conditionallyUpdateWallets(store.getState(), dispatch, list).catch(() => {});
+    }, [coins, dispatch, store]),
+  );
+
+  const {assets, total} = useMemo(
+    () => summarizeBalances({coins, subWallets, balances, rate: id => rateFor(rates, id, currency)}),
+    [coins, subWallets, balances, rates, currency],
+  );
+  const [, , symbol] = formatCurrency({amount: '0.00', code: currency});
+  const fiat = formatFiat(total);
+  const isZero = total != null && total.isZero();
+
+  // Any reported funds count, also when another sub-wallet of the coin has not loaded.
+  const hasFunds = assets.some(a => a.crypto.isGreaterThan(0));
+  const prompt = backupPrompt(backup, hasFunds);
+
+  // First funds: the sheet, one time. It is marked as shown when it opens, so a restart while it
+  // is open shows the card, not the sheet again.
+  // It waits while the identity check starts (it opens once the check settled).
+  useEffect(() => {
+    if (prompt !== 'sheet' || identityStarting) return;
+    setFundsSheet(true);
+    setBackup(r => ({...r, fundsSheetShown: true}));
+    markFundsSheetShown(accountHash);
+  }, [prompt, accountHash, identityStarting]);
+
+  // From the funds sheet: navigate once this sheet is gone (iOS onDismiss), so iOS never drops the
+  // "Choose a way" sheet and leaves the clear backup card over Home. Android: at once, as before.
+  const fundsNext = useAfterDismiss();
+  const openBackup = () => {
+    const go = () => navigation.navigate('RedesignBackup');
+    if (!fundsSheet) {
+      go();
+      return;
+    }
+    setFundsSheet(false);
+    fundsNext.after('funds', go);
+  };
+
+  const backupCard = prompt === 'card' && !fundsSheet;
+  // Debug builds: a state chosen in Settings (device QA) instead of the real one.
+  const preview = useIdentityPreview();
+  const identityShown = preview ?? (identity.status ? {...identity.status, loadError: identity.loadError} : null);
+  const identityRow = identityShown ? identityRowFor({...identityShown, passOffered: !preview && (humanPass.offerOpen || humanPass.hasPass)}) : null;
+  const identityError = !!identityShown?.loadError;
+  const slot = homeSlotFor({backupCard, identity: identityRow, hidden: preview ? [] : identityHidden});
+  // The identity sheet follows the state while it is open, and keeps its last text while it closes
+  // (the row may go meanwhile, S8).
+  const identityOpen = identitySheet && slot === 'identity';
+  // The row went (S8, hidden) while its sheet was open: the sheet stays closed when a row comes back.
+  useEffect(() => {
+    if (identitySheet && slot !== 'identity') setIdentitySheet(false);
+  }, [identitySheet, slot]);
+  const shownRow = useRef(null);
+  if (identityOpen) shownRow.current = {row: identityRow, loadError: identityError};
+  const identityNext = useAfterDismiss();
+  const [reading, setReading] = useState(false);
+  const onIdentityAction = action => {
+    const state = identityRow?.state;
+    if (action === 'verify') {
+      // The Sumsub screens open once the sheet is gone, on both platforms (iOS drops a screen
+      // presented while a sheet still leaves; on Android it would come over the leaving sheet).
+      setIdentitySheet(false);
+      setIdentityTapped(true);
+      identityNext.after(
+        'identity',
+        () => {
+          // identity.busy takes over in the same commit (verify sets it before its first wait).
+          setIdentityTapped(false);
+          identity.verify();
+        },
+        AFTER_DISMISS,
+      );
+    } else if (action === 'hide') {
+      // "Not now": hidden until the next app start. "Hide" (S5, rejected for good): stored, for
+      // good for this profile (dismissIdentityCard).
+      setIdentitySheet(false);
+      setIdentityHidden(h => [...h, state]);
+      dismissIdentityCard(accountHash, state);
+    } else if (action === 'read') {
+      setReading(true);
+      identity.reload().finally(() => setReading(false));
+    }
+  };
+  const identitySheetButtons = (() => {
+    const shown = shownRow.current?.row?.sheet;
+    if (!shown) return [];
+    const list = [];
+    if (shown.primary) {
+      list.push({
+        label: shown.primary.label,
+        // In a sheet the confirm button is blue (Max, 2026-12-15, the sheet exception to DESIGN.md
+        // "one filled button per view"); the second button of the pair is the dark button.
+        variant: 'accent',
+        onPress: () => onIdentityAction(shown.primary.action),
+        loading: shown.primary.action === 'read' && reading,
+        testID: 'home-identity-sheet-primary',
+      });
+    }
+    if (shown.quiet) {
+      list.push({
+        label: shown.quiet.label,
+        variant: shown.quiet.text ? 'text' : 'subtle',
+        onPress: () => onIdentityAction(shown.quiet.action),
+        testID: 'home-identity-sheet-quiet',
+      });
+    }
+    return list;
+  })();
+  // The Valu ID sheet: follows the row while open, keeps its last text while it closes. A "ready"
+  // row goes once the user has opened it (seen). "Choose another Valu ID" opens Create your Valu ID
+  // (retry mode) once the sheet is gone.
+  const valuOpen = valuSheet && !!valuRow;
+  useEffect(() => {
+    if (valuSheet && !valuRow) setValuSheet(false);
+  }, [valuSheet, valuRow]);
+  const shownValu = useRef(null);
+  if (valuOpen) shownValu.current = valuRow;
+  const valuNext = useAfterDismiss();
+  // A ready row goes at once: its close button, "Done", or any close of its sheet.
+  const dismissValu = row => {
+    if (row?.state !== VALU_ID_ROW.READY) return;
+    setKeptValu(null);
+    if (accountHash) writeValuId(accountHash, markValuIdSeen(row.fqn)).catch(() => {});
+  };
+  const closeValu = () => {
+    setValuSheet(false);
+    dismissValu(shownValu.current);
+  };
+  const onValuAction = action => {
+    if (action === 'choose') {
+      setValuSheet(false);
+      valuNext.after('valu', () => navigation.navigate('RedesignChooseValuId', {retry: true}), AFTER_DISMISS);
+    } else {
+      closeValu();
+    }
+  };
+  const valuButtons = shownValu.current?.sheet?.primary
+    ? [
+        {
+          label: shownValu.current.sheet.primary.label,
+          variant: 'secondary',
+          onPress: () => onValuAction(shownValu.current.sheet.primary.action),
+          testID: 'home-valu-id-sheet-primary',
+        },
+      ]
+    : [];
+  // Paper p-5-0: Home after the backup (09) has no card. One card at a time in the slot (backup or
+  // identity check), the Valu ID row above it.
+  const showBalances = SHOW_BALANCES && welcome !== undefined;
+  const {rows: credentialActivity, count: credentialCount, loaded: credentialsLoaded} = useCredentialActivity();
+  const openRequests = useOpenRequests().filter(r => r.title);
+  const real = [...credentialActivity];
+  if (backup?.backedUpAt) real.push({...BACKUP_ROW, at: backup.backedUpAt, key: 'backup', avatar: 'backup'});
+  // The ready Valu ID stays here after its Home row went (Max, 2026-12-16).
+  const valuActivity = valuIdActivityRow(valuId);
+  if (valuActivity) real.push(valuActivity);
+  if (!DEMO_HOME && welcome && ACTIVITY_COPY[welcome.kind]) real.push({...ACTIVITY_COPY[welcome.kind], at: welcome.at, key: 'wallet'});
+  real.sort((x, y) => y.at - x.at);
+  // Sample content only for an account with nothing real yet: one real request or activity row
+  // and Home shows only real rows in the request and activity areas. Only once the stored
+  // credentials are read: an empty list while they decrypt is not "nothing real".
+  const hasReal = real.length > 0 || openRequests.length > 0 || credentialCount > 0;
+  const showSamples = DEMO_HOME && credentialsLoaded && !hasReal;
+  const rows = [
+    ...real.map(r => ({avatar: 'valu', ...r, time: timeAgo(r.at)})),
+    ...(showSamples ? DEMO_ACTIVITY : []),
+  ];
+  const openActivity = row => navigation.navigate('RedesignCredentialDetail', {id: row.id});
+
+  return (
+    <BackdropSourceContext.Provider value={root}>
+    <View ref={root} collapsable={false} style={styles.root}>
+      {/* Figma Home: the hexagon pattern stays behind the top of the screen, also behind the status bar.
+          A picture only: out of the accessibility tree (TalkBack read it as "Unlabelled", 2026-12-14). */}
+      <View style={[styles.hex, hexSize]} pointerEvents="none" accessible={false} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
+        <Image source={HEX_BACKGROUND.source} style={hexSize} resizeMode="cover" accessible={false} accessibilityIgnoresInvertColors />
+        {/* The pattern fades into the page background over its lower part: no hard edge at any width. */}
+        <Svg style={styles.hexFade} width="100%" height="100%" viewBox="0 0 1 1" preserveAspectRatio="none">
+          <Defs>
+            <LinearGradient id="hexFade" x1="0" y1="0" x2="0" y2="1">
+              <Stop offset="0.2" stopColor={colors.surface} stopOpacity="0" />
+              <Stop offset="0.55" stopColor={colors.surface} stopOpacity="0.75" />
+              <Stop offset="0.8" stopColor={colors.surface} stopOpacity="1" />
+              <Stop offset="1" stopColor={colors.surface} stopOpacity="1" />
+            </LinearGradient>
+          </Defs>
+          <Rect x="0" y="0" width="1" height="1" fill="url(#hexFade)" />
+        </Svg>
+      </View>
+      {/* The scroll area starts under the status bar, so the balance never scrolls under the clock. */}
+      <ScrollView
+        style={{marginTop: insets.top}}
+        // flexGrow: the content fills the screen, so Activity sits at the bottom (Figma Screens V4 Home,
+        // Max 2026-12-16); on a long Home it scrolls as before.
+        contentContainerStyle={{flexGrow: 1, paddingTop: 8, paddingBottom: TAB_BAR_CLEARANCE + insets.bottom}}
+        showsVerticalScrollIndicator={false}>
+        <View style={styles.header}>
+          <HeaderButton icon="headerScan" label="Scan QR code" onPress={() => navigation.navigate('RedesignScanRequest')} testID="home-scan" />
+          {/* No gear (H1, Max 2026-12-08): the Settings rows are in the Account tab. */}
+        </View>
+
+        {valuRow ? (
+          <IdentityRow
+            // A new state is a new row: a close motion never carries over to it (Astra review).
+            key={`valu-${valuRow.state}`}
+            row={valuRow}
+            art={<ValuIdHex state={valuRow.state} size="tile" testID="home-valu-id-row-art" />}
+            busy={identityStarting}
+            onPress={() => {
+              if (identityStarting) return;
+              if (valuRow.state === VALU_ID_ROW.OFFER) navigation.navigate('RedesignChooseValuId', {retry: true, fresh: true});
+              else setValuSheet(true);
+            }}
+            onClose={() => dismissValu(valuRow)}
+            testID="home-valu-id-row"
+          />
+        ) : null}
+        {slot === 'backup' ? (
+          <HomeCard
+            icon="shieldAlertYellow"
+            title="Your funds have no backup"
+            body="If you lose this phone, you lose your funds."
+            button="Back up now"
+            onPress={openBackup}
+            testID="home-backup-card"
+          />
+        ) : null}
+        {slot === 'identity' ? (
+          <IdentityRow
+            key={`identity-${identityRow.state}`}
+            row={identityRow}
+            style={valuRow ? styles.secondRow : null}
+            loadError={identityError}
+            busy={identityStarting}
+            onPress={() => {
+              if (!identityStarting) setIdentitySheet(true);
+            }}
+            // "Verify your identity": the same as "Not now" (until the next app start).
+            onClose={() => onIdentityAction('hide')}
+          />
+        ) : null}
+        {showBalances ? (
+          <View style={styles.balance} testID="home-balance">
+            <Text style={[type.labelSmall, styles.text]}>Total Balance</Text>
+            {/* a11y-reason: an amount is one number on one line: it shrinks to fit rather than wrap digits. */}
+            <Text style={[type.display, styles.text]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.5}>
+              {!showBalance ? (
+                '***'
+              ) : fiat == null ? (
+                '—'
+              ) : (
+                <>
+                  {symbol || currency}
+                  <Text style={{color: isZero ? colors.textPlaceholder : colors.text}}>{fiat}</Text>
+                </>
+              )}
+            </Text>
+            <View style={styles.assets}>
+              {assets.map(({coin, crypto, known}) => {
+                // Name, ticker and icon as the Money screens (Verus Mobile rules, mainnet icons on testnet).
+                const look = assetPresentation(coin);
+                return (
+                <View key={coin.id} style={styles.assetRow}>
+                  <CoinAvatar coin={coin} size={32} ringColor={colors.surface} />
+                  <View style={styles.assetText}>
+                    <Text style={[type.label, styles.text]} numberOfLines={1}>
+                      {look.name}
+                    </Text>
+                    <Text style={[type.caption, {color: colors.textSecondary, opacity: crypto.isZero() ? 0.53 : 1}]}>
+                      {showBalance ? `${known ? formatCrypto(crypto) : '—'} ${look.ticker}` : '***'}
+                    </Text>
+                  </View>
+                </View>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
+
+        {/* The free space between the top cards and Activity: requests at its top, or the empty state
+            in its middle when nothing else is on Home. Activity stays at the bottom. */}
+        <View style={styles.middle}>
+          <HomeRequests navigation={navigation} showEmpty={!slot && !valuRow} below={!!slot || !!valuRow} />
+        </View>
+
+        <View style={styles.section}>
+          <Text style={[type.titleSmall, styles.sectionTitle]} accessibilityRole="header">
+            Activity
+          </Text>
+          {rows.length ? (
+            <ActivityList
+              rows={rows.slice(0, HOME_ACTIVITY_MAX)}
+              onOpen={openActivity}
+              // "See all" only when Home does not show every row (Figma shows it from two rows on).
+              onSeeAll={rows.length > HOME_ACTIVITY_MAX ? () => navigation.navigate('RedesignActivity', {rows}) : undefined}
+            />
+          ) : (
+            <Text style={[type.body, {color: colors.textSecondary, paddingHorizontal: 16}]}>No activity yet.</Text>
+          )}
+        </View>
+      </ScrollView>
+
+      {/* The identity sheet: closes by the handle, a drag down, a tap outside and Android Back. */}
+      <Sheet
+        visible={identityOpen}
+        onClose={() => setIdentitySheet(false)}
+        onDismiss={() => identityNext.dismissed('identity')}
+        art={shownRow.current ? <PassFan state={shownRow.current.row.state} loadError={shownRow.current.loadError} size="sheet" testID="home-identity-sheet-art" /> : null}
+        title={shownRow.current?.row.title ?? ''}
+        body={shownRow.current?.row.sheet.body}
+        buttons={identitySheetButtons}
+        testID="home-identity-sheet"
+      />
+      {/* The Valu ID sheet: closes by the handle, a drag down, a tap outside and Android Back. */}
+      <Sheet
+        visible={valuOpen}
+        onClose={closeValu}
+        onDismiss={() => valuNext.dismissed('valu')}
+        art={shownValu.current ? <ValuIdHex state={shownValu.current.state} size="sheet" testID="home-valu-id-sheet-art" /> : null}
+        title={shownValu.current?.sheet.title ?? ''}
+        body={shownValu.current?.sheet.body}
+        buttons={valuButtons}
+        testID="home-valu-id-sheet">
+        {shownValu.current ? (
+          <Text style={[type.bodyLarge, styles.text]} testID="home-valu-id-sheet-id">
+            {breakableId(shownValu.current.fqn)}
+          </Text>
+        ) : null}
+      </Sheet>
+      {/* S10: the check could not start (useIdentityCheck). */}
+      <Sheet {...identity.sheetProps} icon={<Icon name="shieldAlert" />} />
+      <Sheet
+        visible={fundsSheet}
+        onClose={() => setFundsSheet(false)}
+        onDismiss={() => fundsNext.dismissed('funds')}
+        icon={<Icon name="shieldAlert" />}
+        title="You received funds"
+        body="Back up your profile now. If you lose this phone, you lose your funds."
+        testID="home-funds-sheet"
+        buttons={[
+          {label: 'Back up now', variant: 'accent', onPress: openBackup, testID: 'home-funds-backup'},
+          {label: 'Later', onPress: () => setFundsSheet(false), testID: 'home-funds-later'},
+        ]}
+      />
+    </View>
+    </BackdropSourceContext.Provider>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.surface},
+  text: {color: colors.text},
+  header: {flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 16},
+  headerButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...(IS_ANDROID ? {backgroundColor: colors.fillIconButton} : null),
+  },
+  card: {
+    marginTop: 33,
+    marginHorizontal: 16,
+    padding: 24,
+    gap: 48,
+    borderRadius: 24,
+    backgroundColor: colors.surfaceCard,
+    // Team Home (Paper p-1-0, "Onboarding 11 - Home"): the card has a 1 px border.
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  cardActions: {gap: 6},
+  balance: {marginTop: 44, paddingHorizontal: 16, gap: 8},
+  assets: {marginTop: 20, gap: 16},
+  assetRow: {flexDirection: 'row', alignItems: 'center', gap: 12},
+  assetText: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12},
+  // Figma Home 2078:34913: "Activity" 20 / 24 at left 36 (16 inside the card edge), card 12 below.
+  middle: {flexGrow: 1},
+  section: {marginTop: 32, paddingHorizontal: 16, gap: 12},
+  sectionTitle: {color: colors.textSecondary, paddingHorizontal: 16},
+  hex: {position: 'absolute', top: 0, left: 0, overflow: 'hidden'},
+  // Overlay reaches 4 dp past the picture (and fully opaque from 80%), so no edge of the image shows on a short phone.
+  hexFade: {position: 'absolute', top: 0, left: 0, right: 0, bottom: -4},
+  // The identity check row under the Valu ID row (valuid-status.html A: two rows, 12 apart).
+  secondRow: {marginTop: 12},
+});

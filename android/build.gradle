@@ -30,6 +30,8 @@ allprojects {
         mavenCentral()
         google()
         maven { url 'https://www.jitpack.io' }
+        // Sumsub Mobile SDK (identity check, @sumsub/react-native-mobilesdk-module).
+        maven { url 'https://maven.sumsub.com/repository/maven-public/' }
     }
 }
 
@@ -115,8 +117,8 @@ subprojects {
         }
 
         if (details.requested.group == 'com.google.android.gms' && details.requested.name == 'play-services-basement') {
-            details.useVersion '18.0.2'
-            details.because 'https://security.snyk.io/vuln/SNYK-JAVA-COMGOOGLEANDROIDGMS-2987459'
+            details.useVersion '18.5.0'
+            details.because 'https://security.snyk.io/vuln/SNYK-JAVA-COMGOOGLEANDROIDGMS-2987459 (fixed in 18.0.2 or later); 18.5.0 is required by the Sumsub SDK'
         }
 
         if (details.requested.group == 'com.google.protobuf' && details.requested.name == 'protobuf-java') {
@@ -132,6 +134,15 @@ subprojects {
         if (details.requested.group == 'com.google.code.gson' && details.requested.name == 'gson') {
             details.useVersion '2.8.9'
             details.because 'https://security.snyk.io/vuln/SNYK-JAVA-COMGOOGLECODEGSON-1730327'
+        }
+
+        // react-native-vision-camera 4.7.3 asks for CameraX 1.5.0-alpha03, which throws a
+        // NullPointerException on Android 17 (API 37) when it lists the new dynamic range profiles,
+        // so the camera module fails to load. 1.5.2 and later skip the unknown profiles. Not 1.6+:
+        // it is not compatible with vision-camera 4.7.3. Remove when vision-camera asks for 1.5.2+.
+        if (details.requested.group == 'androidx.camera') {
+            details.useVersion '1.5.3'
+            details.because 'CameraX 1.5.0-alpha03 crashes on Android 17 dynamic range profiles'
         }
 
         // Force media3 to 1.5.0 to avoid dexing issues with 1.8.0

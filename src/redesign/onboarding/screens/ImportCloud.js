@@ -1,0 +1,178 @@
+// Import iCloud 03 - Backup password (Paper p-2-0; Android says Google Drive): the backup found in
+// the cloud (the only one, or the one picked on "Choose a backup"; Back returns there) opens with its backup password (openCloudBackup: Argon2id, AES-256-GCM). Then the import
+// path goes on to Create password, as the other lanes. A failed tag check is "not correct"; a file
+// that does not open for another reason is damaged, or from a newer app.
+import React, {useEffect, useRef, useState} from 'react';
+import {Platform, Pressable, StyleSheet, View} from 'react-native';
+import {FIELD_LABEL, Text, TextInput} from '../../components/Text';
+import ValuButton from '../../components/ValuButton';
+import {DenseScreen, ErrorText, Heading, StepBlock, TopBar, useFocusOnArrival} from '../../components/Layout';
+import Icon from '../../components/Icon';
+import StepIcon from '../../components/StepIcons';
+import useSecureScreen from '../../components/useSecureScreen';
+import {ROUTES, nextRoute} from '../../logic/steps';
+import {colors, type} from '../../theme/tokens';
+import {backupDateText, openCloudBackup} from '../../../utils/cloudBackup/cloudBackup';
+import {cloudErrorKind} from '../../../utils/cloudBackup/cloudErrors';
+import {cloudCopy} from '../../cloud/useCloudStore';
+import {useOnboarding} from '../OnboardingContext';
+import {RIPPLE_ICON} from '../../components/press';
+
+const PASSWORD_PROPS = Platform.select({
+  ios: {textContentType: 'oneTimeCode', spellCheck: false, autoCorrect: false},
+  default: {autoComplete: 'off', importantForAutofill: 'no', textContentType: 'none', autoCorrect: false},
+});
+
+export default function ImportCloud({navigation}) {
+  const ob = useOnboarding();
+  const found = ob.cloudBackup;
+  const copy = cloudCopy(found?.kind);
+  const [password, setPassword] = useState('');
+  const [visible, setVisible] = useState(false);
+  const [focused, setFocused] = useState(false);
+  // null | 'wrong' | 'damaged' | 'update'
+  const [error, setError] = useState(null);
+  const [opening, setOpening] = useState(false);
+  const input = useRef(null);
+  // Back during the unlock (it runs Argon2id, about a second): the result is dropped. It must not
+  // put a seed into the onboarding state after the user left this screen. The open also stops before
+  // the next file of the row: no more Argon2id runs with the password after Back.
+  const attempt = useRef(0);
+  useEffect(() => {
+    const off = navigation.addListener('beforeRemove', () => {
+      attempt.current += 1;
+    });
+    return () => {
+      off();
+      attempt.current += 1;
+    };
+  }, [navigation]);
+  // Android: no Recents picture or screenshot of a shown password.
+  useSecureScreen(password.length > 0);
+  useFocusOnArrival(() => input.current?.focus());
+
+  const open = async () => {
+    if (opening || password.length === 0 || !found) return;
+    const mine = ++attempt.current;
+    setOpening(true);
+    setError(null);
+    try {
+      const {seed, backupId, createdAt, walletId, name} = await openCloudBackup(found, password, {
+        isCancelled: () => mine !== attempt.current,
+      });
+      if (mine !== attempt.current) return;
+      // The name step shows the account name of the backup; the user can keep or change it.
+      ob.setRecoverySecret(seed, {cloudBackupId: backupId, cloudWalletId: walletId ?? null, name: name ?? null});
+      ob.setCloudBackup(null);
+      setPassword('');
+      // Replace: the backup is open and the file is dropped, so Back from Name your account goes to
+      // Welcome with the import sheet, not to this screen with nothing to unlock.
+      ob.sheetReturn.current = 'ways';
+      // The open can give an older file of the row (the newest did not open with this password, or
+      // is damaged): the next screen says which backup came back.
+      navigation.replace(nextRoute('import', ROUTES.importCloud), {
+        restored: {date: backupDateText(createdAt), name: name ?? null},
+      });
+    } catch (e) {
+      if (mine !== attempt.current) return;
+      const kind = cloudErrorKind(e);
+      setError(kind === 'wrong-password' ? 'wrong' : kind === 'update-app' ? 'update' : 'damaged');
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const message =
+    error === 'wrong'
+      ? copy.wrongPassword
+      : error === 'update'
+        ? copy.updateBody
+        : error === 'damaged'
+          ? copy.damagedBody
+          : null;
+
+  return (
+    <DenseScreen
+      topBar={<TopBar onBack={() => navigation.goBack()} />}
+      footer={
+        <ValuButton
+          label="Continue"
+          onPress={open}
+          loading={opening}
+          disabled={password.length === 0}
+          testID="cloud-unlock-continue"
+        />
+      }>
+      <StepBlock>
+        <View style={styles.content}>
+          <Heading
+            icon={<StepIcon name="import" />}
+            title={copy.unlockTitle}
+            body={copy.unlockBody(backupDateText(found?.createdAt), found?.name)}
+          />
+          <View style={styles.group}>
+            <Text {...FIELD_LABEL} style={[type.bodyStrong, styles.label]}>Backup password</Text>
+            <View
+              style={[
+                styles.field,
+                {borderColor: error === 'wrong' ? colors.error : focused ? colors.accent : colors.borderField},
+              ]}>
+              <TextInput
+                ref={input}
+                value={password}
+                onChangeText={t => {
+                  setPassword(t);
+                  setError(null);
+                }}
+                editable={!opening}
+                secureTextEntry={!visible}
+                onFocus={() => setFocused(true)}
+                onBlur={() => setFocused(false)}
+                onSubmitEditing={open}
+                submitBehavior="blurAndSubmit"
+                returnKeyType="done"
+                autoCapitalize="none"
+                selectionColor={colors.accent}
+                cursorColor={colors.accent}
+                accessibilityLabel="Backup password"
+                style={[type.bodyLarge, styles.input, !visible && password.length > 0 && styles.bullets]}
+                testID="cloud-unlock-input"
+                {...PASSWORD_PROPS}
+              />
+              <Pressable
+                onPress={() => setVisible(v => !v)}
+                hitSlop={14}
+                android_ripple={RIPPLE_ICON}
+                accessibilityRole="button"
+                accessibilityLabel={visible ? 'Hide password' : 'Show password'}>
+                <Icon name="eye" />
+              </Pressable>
+            </View>
+            <ErrorText reveal>{message}</ErrorText>
+            {opening ? <Text style={[type.body, styles.note]}>Unlocking the backup.</Text> : null}
+          </View>
+        </View>
+      </StepBlock>
+    </DenseScreen>
+  );
+}
+
+const styles = StyleSheet.create({
+  content: {gap: 24},
+  group: {gap: 8},
+  label: {color: colors.textSecondary},
+  field: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 18,
+    paddingLeft: 20,
+    paddingRight: 16,
+    borderRadius: 30,
+    borderWidth: 1,
+    backgroundColor: colors.surfaceCard,
+  },
+  input: {flex: 1, color: colors.text, padding: 0, lineHeight: 19, height: 19},
+  bullets: {letterSpacing: 1.9},
+  note: {color: colors.textSecondary},
+});

@@ -10,6 +10,10 @@ import store from '../../../store'
 import {AUTHENTICATE_USER} from '../../constants/storeType'
 import {SecureStorage} from '../../keychain/secureStore'
 import {USER_DATA_STORAGE_INTERNAL_KEY} from '../../../../env/index'
+import {installMemoryFiles} from '../../../tests/helpers/accountFixtures'
+
+// The attestation file (password changes and new accounts touch it): an in-memory file system.
+beforeEach(() => installMemoryFiles())
 
 describe('Authentication data storage and retrieval', () => {
   it('can store user with both dlight and electrum seeds', () => {
@@ -44,7 +48,7 @@ describe('Authentication data storage and retrieval', () => {
 
     return checkPinForUser(MOCK_PIN, id)
     .then(res => {
-      expect(Object.keys(res).length).toBe(3)
+      expect(Object.keys(res).length).toBe(4)
       expect(res.electrum).toBe(electrum)
       expect(res.dlight_private).toBe(dlight_private)
     })
@@ -85,7 +89,7 @@ describe('Authentication data storage and retrieval', () => {
       return checkPinForUser(MOCK_PIN_TWO, id)
     })
     .then(res => {
-      expect(Object.keys(res).length).toBe(3)
+      expect(Object.keys(res).length).toBe(4)
       expect(res.electrum).toBe(electrum)
       expect(res.dlight_private).toBe(dlight_private)
     })

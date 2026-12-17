@@ -1,0 +1,180 @@
+// Import 02 - Choose a way (Paper p-2-0): a sheet with a grabber over Welcome. A swipe down, a tap
+// on the backdrop or Back closes it.
+// With cloud backup (Paper "Import 02 - Choose a way"): the large light tile "From iCloud" (Android:
+// "From Google Drive"), the row "Import phrase", and the small tiles Scan QR and From NFC chip.
+// Without cloud ("Alternative - Import 02 - Choose a way, without cloud"): the large light tile is
+// "Import phrase", with the same two small tiles.
+// The tiles are shared with the backup sheet (BackupWaySheet).
+import React from 'react';
+import {ActivityIndicator, Pressable, StyleSheet, View} from 'react-native';
+import {Text, useStacked} from '../../components/Text';
+import {SheetFrame} from '../../components/Sheet';
+import Icon from '../../components/Icon';
+import {colors, radius, type} from '../../theme/tokens';
+import {RIPPLE, RIPPLE_ON_LIGHT, pressedStyle, rippleClip} from '../../components/press';
+
+export function SmallTile({icon, label, onPress, testID}) {
+  const stacked = useStacked();
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      testID={testID}
+      android_ripple={RIPPLE}
+      style={({pressed}) => [rippleClip, styles.small, stacked && styles.smallStacked, pressedStyle(pressed, styles.smallPressed)]}>
+      <Icon name={icon} />
+      <Text style={[type.label, styles.smallLabel]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+// pending: the tap is being checked (Backup: the cloud check); a spinner in place of the chevron,
+// and no second tap.
+export function BigTile({icon, title, body, onPress, testID, pending = false}) {
+  return (
+    <Pressable
+      onPress={pending ? undefined : onPress}
+      accessibilityRole="button"
+      accessibilityLabel={`${title}. ${body}`}
+      accessibilityState={{busy: pending}}
+      testID={testID}
+      android_ripple={RIPPLE_ON_LIGHT}
+      style={({pressed}) => [rippleClip, styles.big, pending && styles.bigPressed, pressedStyle(pressed, styles.bigPressed)]}>
+      <View style={styles.bigTop}>
+        <Icon name={icon} />
+        {pending ? <ActivityIndicator color={colors.textOnPrimary} testID={`${testID}-pending`} /> : <Icon name="chevronDark" />}
+      </View>
+      <View style={styles.bigTexts}>
+        <Text style={[type.titleSmall, styles.bigTitle]}>{title}</Text>
+        <Text style={[type.body, styles.bigBody]}>{body}</Text>
+      </View>
+    </Pressable>
+  );
+}
+
+// Paper: the 72-high dark row with the icon at the left (Import 02, "Import phrase").
+export function RowTile({icon, title, body, onPress, testID}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={`${title}. ${body}`}
+      testID={testID}
+      android_ripple={RIPPLE}
+      style={({pressed}) => [rippleClip, styles.rowTile, pressedStyle(pressed, styles.smallPressed)]}>
+      <Icon name={icon} />
+      <View style={styles.rowTexts}>
+        <Text style={[type.label, styles.smallLabel]}>{title}</Text>
+        <Text style={[type.body, styles.rowBody]}>{body}</Text>
+      </View>
+    </Pressable>
+  );
+}
+
+// The two small tiles side by side. Large system text (components/Text.js, STACK_SCALE): one above
+// the other, so a label keeps whole words (accessibility rule 6).
+export function SmallTileRow({children}) {
+  const stacked = useStacked();
+  return <View style={[sheetStyles.row, stacked && styles.rowStacked]}>{children}</View>;
+}
+
+// cloud: null for the sheet without cloud, else {title, body} of the cloud tile.
+export default function ImportWaySheet({visible, onClose, onChoose, cloud = null}) {
+  return (
+    <SheetFrame visible={visible} onClose={onClose} grabber cardStyle={styles.card} testID="import-way-sheet">
+      <WaySheetTitle>Recover your profile</WaySheetTitle>
+      {cloud ? (
+        <>
+          <BigTile
+            icon="cloudDark"
+            title={cloud.title}
+            body={cloud.body}
+            onPress={() => onChoose('cloud')}
+            testID="import-way-cloud"
+          />
+          <RowTile
+            icon="wayPaper"
+            title="Import phrase"
+            body="Words or private key"
+            onPress={() => onChoose('phrase')}
+            testID="import-way-phrase"
+          />
+        </>
+      ) : (
+        <BigTile
+          icon="wayPhrase"
+          title="Import phrase"
+          body="Words or private key"
+          onPress={() => onChoose('phrase')}
+          testID="import-way-phrase"
+        />
+      )}
+      <SmallTileRow>
+        <SmallTile icon="wayQr" label="Scan QR" onPress={() => onChoose('qr')} testID="import-way-qr" />
+        <SmallTile icon="wayNfc" label="From NFC chip" onPress={() => onChoose('nfc')} testID="import-way-nfc" />
+      </SmallTileRow>
+    </SheetFrame>
+  );
+}
+
+// The visible title of a sheet of choices (Max, 2026-12-14): the first element, a header.
+export function WaySheetTitle({children}) {
+  return (
+    <Text style={[type.titleSmall, sheetStyles.title]} accessibilityRole="header">
+      {children}
+    </Text>
+  );
+}
+
+export const sheetStyles = StyleSheet.create({
+  card: {padding: 12, gap: 8},
+  // In line with the text of the tiles. The space above and below is that of "Select account"
+  // (32 from the handle, 24 to the first tile; measured on iOS 2026-12-14).
+  title: {color: colors.text, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 12},
+  row: {flexDirection: 'row', gap: 8},
+});
+
+const styles = StyleSheet.create({
+  card: sheetStyles.card,
+  big: {
+    minHeight: 124,
+    padding: 16,
+    borderRadius: radius.md,
+    backgroundColor: colors.primary,
+    justifyContent: 'space-between',
+  },
+  bigPressed: {opacity: 0.85},
+  bigTop: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+  bigTexts: {gap: 4},
+  bigTitle: {color: colors.textOnPrimary},
+  bigBody: {color: '#525252'},
+  rowStacked: {flexDirection: 'column'},
+  small: {
+    flex: 1,
+    minHeight: 104,
+    padding: 16,
+    borderRadius: radius.md,
+    backgroundColor: '#FFFFFF0A',
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    justifyContent: 'space-between',
+  },
+  // Stacked: the tile takes the height of its content, not a share of the row.
+  smallStacked: {flexGrow: 0, flexShrink: 0, flexBasis: 'auto'},
+  smallPressed: {backgroundColor: '#FFFFFF14'},
+  smallLabel: {color: colors.text},
+  rowTile: {
+    minHeight: 72,
+    padding: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderRadius: radius.md,
+    backgroundColor: '#FFFFFF0A',
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  rowTexts: {gap: 2, flexShrink: 1},
+  rowBody: {color: '#EBEBEB'},
+});

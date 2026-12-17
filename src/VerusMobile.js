@@ -47,6 +47,9 @@ import { SecureStorage } from "./utils/keychain/secureStore";
 import { recoverPasswordMigration } from "./utils/asyncStore/authDataStorage";
 import { VerusLogo, ValuLogo, ValuSeperator } from "./images/customIcons";
 import Styles from "./styles/index";
+import { getRedesignState, loadRedesignFlag } from "./redesign/state/redesignState";
+import RedesignSplash, { useSplashIsRedesigned } from "./redesign/onboarding/RedesignSplash";
+import AppSwitcherCover from "./redesign/home/AppSwitcherCover";
 export class VerusMobile extends React.Component {
   constructor(props) {
     super(props);
@@ -69,6 +72,8 @@ export class VerusMobile extends React.Component {
   };
 
   handleInactivity() {
+    // The new design has its own native app switcher cover (redesign/home/AppSwitcherCover.js).
+    if (getRedesignState().enabled) return;
     if (this.props.sendModal.type == null) {
       this.setSecurityCover(true)
     }
@@ -96,6 +101,8 @@ export class VerusMobile extends React.Component {
       // Load secret credential from keychain to decrypt data storage, and if loaded successfully, 
       // cycle secret credential with a newly generated one
       await secureStorageInitialization;
+      // Redesign switch (UI only): read it before the first route is chosen.
+      await loadRedesignFlag();
 
       // Resolve any reset interrupted between its journaled storage writes
       // before consumers read password-protected records.
@@ -203,6 +210,7 @@ export class VerusMobile extends React.Component {
 
     return (
       <View style={{ flex: 1 }}>
+        <AppSwitcherCover />
         <Portal.Host>
           <AlertModal />
           {this.props.sendModal.type != null && <SendModal />}
@@ -216,30 +224,41 @@ export class VerusMobile extends React.Component {
           </NavigationContainer>
         </Portal.Host>
         <Modal
-          animationType={this.state.loading ? "fade" : "none"}
+          // Redesign: the dark splash shows at once. A fade let the screen under it show through
+          // for about a quarter second between the launch screen and the splash.
+          animationType={this.state.loading && !getRedesignState().enabled ? "fade" : "none"}
           transparent={false}
           visible={this.state.securityCover || this.state.loading}
         >
-          <View
-            style={[
-              {
-                width: "100%",
-                height: "100%",
-                backgroundColor: "white",
-              },
-              {
-                alignItems: "center",
-                justifyContent: "center",
-              },
-            ]}
-          >
-            <Image source={ValuLogo} style={Styles.valuSplashLogo} />
-          </View>
+          <SplashCover />
         </Modal>
       </View>
     );
   }
 }
+
+// R01 Splash when the redesign is on; the old white splash when it is off.
+const SplashCover = () => {
+  const redesigned = useSplashIsRedesigned();
+  if (redesigned) return <RedesignSplash />;
+  return (
+    <View
+      style={[
+        {
+          width: "100%",
+          height: "100%",
+          backgroundColor: "white",
+        },
+        {
+          alignItems: "center",
+          justifyContent: "center",
+        },
+      ]}
+    >
+      <Image source={ValuLogo} style={Styles.valuSplashLogo} />
+    </View>
+  );
+};
 
 const mapStateToProps = (state) => {
   return {

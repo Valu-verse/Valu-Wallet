@@ -1,0 +1,210 @@
+// Home parts of the credential flows (Figma "Home"): the open requests of this session as rows of
+// one card (issuer tile, name, issuer and time, tag, close mark; Max 2026-12-17), the "Requests &
+// Credentials" empty state, and the activity rows of accepted credentials and passes.
+import React, {useState} from 'react';
+import {Image, Pressable, StyleSheet, View} from 'react-native';
+import {Text, useStacked} from '../components/Text';
+import {SvgXml} from 'react-native-svg';
+import Icon from '../components/Icon';
+import {RIPPLE, RIPPLE_ICON, pressedStyle, rippleClip} from '../components/press';
+import {colors, radius, type} from '../theme/tokens';
+import {timeAgo} from '../state/welcomeState';
+import {closeRequest, useOpenRequests, useSharedActivity} from './credentialRequests';
+import {useStoredCredentials} from './useStoredCredentials';
+import {cardTextColour, NEUTRAL_CARD_COLOUR} from './credentialFormat';
+import {rowCloseLabel} from './rowClose';
+import {HOME_SVG} from '../home/homeArt';
+
+const KIND_TAG = {offer: 'Credential', pass: 'Pass', credential: 'Credential', share: 'Request'};
+
+// The trailing close mark: the mark of the Home rows (home/IdentityRow.js), 20, in the status line
+// colour with a 2 stroke.
+const CLOSE_ICON = 20;
+const TRAIL_COLOR = '#EBEBEBCC';
+
+// One open request as a Home row (Max, 2026-12-17: no buttons on the card). An offer (credential or
+// pass): the item's name ("HumanPass") as the title, the issuer and the time on the line under it. A
+// share request: the requester as the title, what it asks and the time under it. `label`: the one
+// screen reader element of the row (name, kind, issuer or ask, time).
+export function requestRowFor(item, now = Date.now()) {
+  const tag = KIND_TAG[item?.kind] ?? 'Request';
+  const share = item?.kind === 'share';
+  const title = share ? item.title : item?.body || item?.title || '';
+  const from = share ? item.body : item?.body && item.title !== item.body ? item.title : null;
+  const when = item?.receivedAt != null ? timeAgo(item.receivedAt, now) : null;
+  const line = [from, when].filter(Boolean).join(' · ');
+  const label = [title, share ? 'request' : `${tag.toLowerCase()} from ${from || 'an issuer'}`, share && from ? from : null, when].filter(Boolean).join(', ');
+  return {title, line, tag, share, label};
+}
+
+// 40 x 40 tile in the card colour with the issuer mark (Figma Home "Activity") or else the logo
+// text; dark or light, whichever reads better on that colour.
+export function CredentialTile({colour = NEUTRAL_CARD_COLOUR, logo, logoImage, title}) {
+  const ink = cardTextColour(colour);
+  // An image the system cannot decode (for example a truncated PNG) shows the logo text, as the card does.
+  // The state names the failed source, so a reused tile with a new source tries the new image.
+  const uri = logoImage ? `data:${logoImage.mimetype};base64,${logoImage.base64}` : null;
+  const [brokenUri, setBrokenUri] = useState(null);
+  const broken = brokenUri === uri;
+  return (
+    <View style={[styles.tile, {backgroundColor: colour}]}>
+      {logoImage && !broken ? (
+        // Decorative: the row title names the card.
+        <Image
+          source={{uri}}
+          style={[styles.tileImage, logoImage.transparent && {tintColor: ink}]}
+          onError={() => setBrokenUri(uri)}
+          accessibilityIgnoresInvertColors
+          accessibilityElementsHidden
+          importantForAccessibility="no"
+        />
+      ) : (
+        <Text style={[type.labelSmall, {color: ink}]}>{logo || (title || '').charAt(0).toUpperCase()}</Text>
+      )}
+    </View>
+  );
+}
+
+// A short test id of a request: a hash of its whole text (two requests can end with the same bytes).
+export const requestTestId = hex => {
+  let h = 0;
+  for (let i = 0; i < hex.length; i++) h = (Math.imul(h, 31) + hex.charCodeAt(i)) >>> 0;
+  return `home-request-${h.toString(16).padStart(8, '0')}`;
+};
+
+// One request row in the form of the Home rows (home/IdentityRow.js: 40 tile, title 16 / 19 / 600,
+// one status line, one trailing slot centred in the row, its centre 28 from the card edge). A tap on
+// the row opens the sheet; the close mark is a button of its own (48 touch area) that dismisses the
+// request, as "Dismiss" did.
+function RequestRow({item, onOpen, first}) {
+  const row = requestRowFor(item);
+  const id = requestTestId(item.hex);
+  // Large system text (130 % and up): the tag goes under the title, so the title keeps the width.
+  const stacked = useStacked();
+  const tag = <Text style={[type.caption, {color: row.share ? colors.androidActive : colors.highlight}]}>{row.tag}</Text>;
+  return (
+    <View testID={id}>
+      {first ? null : <View style={styles.rowDivider} />}
+      <Pressable
+        onPress={() => onOpen(item)}
+        accessibilityRole="button"
+        accessibilityLabel={row.label}
+        accessibilityHint="Opens details"
+        android_ripple={RIPPLE}
+        testID="home-request-open"
+        style={({pressed}) => [rippleClip, styles.row, pressedStyle(pressed, {opacity: 0.7})]}>
+        <CredentialTile logo={(item.title || '').charAt(0).toUpperCase()} />
+        <View style={styles.rowText}>
+          <View style={styles.titleRow}>
+            {/* The title and the line wrap (a 360 dp phone, larger text): never cut off. */}
+            <Text style={[type.label, styles.text, styles.flex]}>{row.title}</Text>
+            {stacked ? null : tag}
+          </View>
+          {stacked ? tag : null}
+          {row.line ? <Text style={[type.bodySmall, styles.lineText]}>{row.line}</Text> : null}
+        </View>
+        <View style={styles.trail} />
+      </Pressable>
+      <Pressable
+        onPress={() => closeRequest(item.hex)}
+        accessibilityRole="button"
+        accessibilityLabel={rowCloseLabel({title: row.title})}
+        android_ripple={RIPPLE_ICON}
+        testID="home-request-dismiss"
+        style={({pressed}) => [styles.close, pressedStyle(pressed, {opacity: 0.7})]}>
+        <Icon name="close" size={CLOSE_ICON} color={TRAIL_COLOR} />
+      </Pressable>
+    </View>
+  );
+}
+
+// Open requests, or the empty state when there are none. showEmpty: no other card is on Home, so
+// this area has the Figma height (header to "Activity") and Activity stays in place when the
+// request card takes the place of the empty state. below: a Home row or card is above this one (the
+// card then sits 12 under it, as the second of two rows).
+export function HomeRequests({navigation, showEmpty, below = false}) {
+  // Only checked requests: the sheet names them (issuer or requester, and the item) once the check
+  // has passed. A request still being checked or refused has no title and is not shown.
+  const requests = useOpenRequests().filter(r => r.title);
+  const open = item => navigation.navigate(item.route, {requestHex: item.hex});
+  if (requests.length === 0) {
+    return showEmpty ? (
+      <View style={[styles.area, styles.empty]} testID="home-requests-empty">
+        <SvgXml xml={HOME_SVG.requestsHero} />
+        <Text style={[type.titleSmall, styles.muted, styles.center]} accessibilityRole="header">
+          Requests & Credentials
+        </Text>
+        <Text style={[type.body, styles.muted, styles.center]}>
+          All new requests, credentials & Passes will appear here for you to approve or deny.
+        </Text>
+      </View>
+    ) : null;
+  }
+  // Several open requests: rows of one card, a 1 px line between them.
+  return (
+    <View style={[styles.card, below && styles.cardBelow]} testID="home-requests">
+      {requests.map((item, index) => (
+        <RequestRow key={item.hex} item={item} onOpen={open} first={index === 0} />
+      ))}
+    </View>
+  );
+}
+
+// Activity rows for accepted credentials and passes, and for shares answered in this session. `loaded`: the stored items of the
+// current store text were read and decrypted without an error (before that, an empty list does not
+// mean "none").
+export function useCredentialActivity() {
+  const {items, loaded, current, error} = useStoredCredentials();
+  const sharedRows = useSharedActivity().map(s => ({
+    key: s.key,
+    at: s.at,
+    title: s.title,
+    body: s.signedOnly ? 'Signed' : s.itemName ? `You shared your ${s.itemName}` : 'Shared',
+    tile: {logo: s.title.charAt(0).toUpperCase()},
+  }));
+  const rows = items
+    .filter(i => i.receivedAt != null)
+    .map(i => ({
+      key: `credential-${i.id}`,
+      id: i.id,
+      at: i.receivedAt,
+      title: i.card.name,
+      body: i.card.kind === 'pass' ? 'Pass Accepted' : 'You accepted a credential',
+      // Data that fails its integrity check is not issuer-branded: the neutral tile, no issuer colour or logo image.
+      tile: i.verified
+        ? {colour: i.card.colour, logo: i.card.logo, logoImage: i.card.logoImage, title: i.card.name}
+        : {logo: (i.card.name || '').charAt(0).toUpperCase()},
+    }))
+    .concat(sharedRows);
+  // count: every stored item, also one without a time (it has no activity row but is real content), and each Shared row.
+  return {rows, count: items.length + sharedRows.length, loaded: loaded && current && !error};
+}
+
+const styles = StyleSheet.create({
+  flex: {flex: 1},
+  text: {color: colors.text},
+  muted: {color: colors.textSecondary},
+  center: {textAlign: 'center'},
+  tile: {width: 40, height: 40, borderRadius: 10, alignItems: 'center', justifyContent: 'center'},
+  tileImage: {width: 28, height: 28, resizeMode: 'contain'},
+  // The card of the Home rows (home/IdentityRow.js): 33 under the header, 12 under a row above.
+  card: {marginTop: 33, marginHorizontal: 16, borderRadius: radius.lg, backgroundColor: colors.surfaceCard, overflow: 'hidden'},
+  cardBelow: {marginTop: 12},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 16, padding: 16},
+  rowText: {flex: 1, gap: 4},
+  titleRow: {flexDirection: 'row', alignItems: 'flex-start', gap: 8},
+  // The status line colour of the Home rows (textSecondary at 80 %).
+  lineText: {color: colors.textSecondary, opacity: 0.8},
+  // The 1 px line between two rows, as in the Activity list: under the text column (16 + 40 + 16
+  // from the left), to the card's inner edge.
+  rowDivider: {height: 1, marginLeft: 72, marginRight: 16, backgroundColor: colors.borderSubtle},
+  // The empty trailing slot: 24 wide at 16 from the edge (centre 28); the close button covers it.
+  trail: {width: 24},
+  close: {position: 'absolute', top: 0, bottom: 0, right: 4, width: 48, alignItems: 'center', justifyContent: 'center'},
+  // Figma Home 2078:34913: header bottom at 111, "Activity" at 486, with 32 above it in HomeScreen.
+  // At least that height; on a taller phone the area grows (HomeScreen middle) and Activity stays at
+  // the bottom (Screens V4 Home, Max 2026-12-16).
+  area: {minHeight: 343},
+  // Text column 323 wide on 393. Centred in the area between the header and Activity.
+  empty: {flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 35, gap: 16},
+});

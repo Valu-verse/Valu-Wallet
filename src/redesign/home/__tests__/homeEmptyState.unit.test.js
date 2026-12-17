@@ -1,0 +1,573 @@
+// Home with the demo switch off (DEMO_HOME = false, Max 2026-12-12): an account with no real content
+// sees the designed Home (the "Requests & Credentials" empty state and the "Profile created" row; no
+// welcome card since Max's decision of 2026-12-17), never the sample rows.
+jest.setTimeout(60000);
+
+import React from 'react';
+import {Text} from 'react-native';
+import TestRenderer, {act} from 'react-test-renderer';
+import {Provider} from 'react-redux';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import {P1, hashOf, seedAccounts, signInAs, store} from '../../../tests/helpers/accountFixtures';
+import {DEMO_ACTIVITY, DEMO_HOME} from '../demoHome';
+import {recordWalletMade} from '../../state/welcomeState';
+
+// The dev-build mainnet guard (devNetworkGuard.js) is tested on its own; these tests use mainnet profiles.
+jest.mock('../../credentials/devNetworkGuard', () => ({...jest.requireActual('../../credentials/devNetworkGuard'), blocksMainnetInDev: () => false}));
+jest.mock('@react-navigation/native', () => {
+  const actual = jest.requireActual('@react-navigation/native');
+  const {useEffect} = jest.requireActual('react');
+  return {...actual, useFocusEffect: effect => useEffect(effect, [effect])};
+});
+jest.mock('react-native-safe-area-context', () => ({
+  ...jest.requireActual('react-native-safe-area-context'),
+  useSafeAreaInsets: () => ({top: 0, bottom: 0, left: 0, right: 0}),
+}));
+
+// The sheets draw nothing here; their props are kept for the identity sheet tests.
+let mockSheets = [];
+jest.mock('../../components/Sheet', () => ({
+  __esModule: true,
+  default: props => {
+    mockSheets.push(props);
+    return null;
+  },
+  BackdropSourceContext: jest.requireActual('react').createContext(null),
+}));
+jest.mock('@shopify/react-native-skia', () => {
+  const {View} = jest.requireActual('react-native');
+  const Stub = ({children}) => <View>{children}</View>;
+  return {Canvas: Stub, Circle: Stub, SweepGradient: Stub, vec: () => ({})};
+});
+jest.mock('@callstack/liquid-glass', () => {
+  const {View} = jest.requireActual('react-native');
+  return {LiquidGlassView: View, isLiquidGlassSupported: false};
+});
+
+// The identity check status (Valu server): no answer unless a test sets one.
+const mockAttestation = jest.fn(async () => {
+  throw new Error('offline');
+});
+jest.mock('../../../utils/services/ValuProvider', () => ({
+  __esModule: true,
+  default: {
+    checkAttestationStatus: (...a) => mockAttestation(...a),
+    getValuAttestationStatus: (...a) => mockGetAttestation(...a),
+    getSumsubSdkToken: jest.fn(),
+  },
+}));
+// POST /get-attestation (the HumanPass offer, S7) and the offer check of the Receive sheet.
+const mockGetAttestation = jest.fn(async () => ({success: false, error: 'Applicant has no valid date of birth'}));
+const mockCheckOffer = jest.fn();
+jest.mock('../../credentials/ReceiveCredential', () => ({
+  __esModule: true,
+  default: () => null,
+  checkOfferRequest: (...a) => mockCheckOffer(...a),
+}));
+const mockLaunch = jest.fn();
+// The NetInfo check of sumsubSdk.js (isPhoneOffline).
+let mockPhoneOffline = false;
+beforeEach(() => {
+  mockPhoneOffline = false;
+});
+jest.mock('../../../utils/sumsub/sumsubSdk', () => ({
+  SUMSUB_OUTCOME: {APPROVED: 'approved', PENDING: 'pending', REJECTED: 'rejected', INCOMPLETE: 'incomplete', ERROR: 'error'},
+  isSumsubOffline: () => false,
+  isPhoneOffline: async () => mockPhoneOffline,
+  launchSumsubSdk: (...a) => mockLaunch(...a),
+}));
+
+const HomeScreen = require('../HomeScreen').default;
+const {dismissIdentityCard, markIdentityStarted, readIdentityStarted, resetIdentityHidden} = require('../../state/identityState');
+const {resetIdentityCheckMemory} = require('../../credentials/useIdentityCheck');
+
+const textOf = renderer =>
+  renderer.root
+    .findAllByType(Text)
+    .map(node => [].concat(node.props.children).filter(c => typeof c === 'string').join(''))
+    .join('\n');
+const has = (renderer, testID) => renderer.root.findAll(node => node.props.testID === testID).length > 0;
+
+let navigation;
+// HomeShell's part: the kept requests of the profile are read before Home fetches a HumanPass offer.
+function KeptRequests() {
+  require('../../credentials/credentialRequests').useKeptRequests();
+  return null;
+}
+
+const renderHome = async () => {
+  navigation = {navigate: jest.fn(), isFocused: () => true};
+  let renderer;
+  await act(async () => {
+    renderer = TestRenderer.create(
+      // The app store of the tests has no subscribe: the state is set before Home renders.
+      <Provider store={{getState: () => store.getState(), dispatch: action => store.dispatch(action), subscribe: () => () => {}}}>
+        <KeptRequests />
+        <HomeScreen navigation={navigation} />
+      </Provider>,
+    );
+  });
+  // The welcome and backup records and the stored credentials are read after mount.
+  for (let i = 0; i < 5; i++) {
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    });
+  }
+  return renderer;
+};
+
+const expectNoSamples = renderer => {
+  const text = textOf(renderer);
+  for (const row of DEMO_ACTIVITY) expect(text).not.toContain(row.title);
+};
+
+describe('Home without the demo rows', () => {
+  beforeEach(async () => {
+    mockAttestation.mockReset();
+    mockAttestation.mockRejectedValue(new Error('offline'));
+    await seedAccounts([{name: 'Main wallet', password: P1}]);
+    await signInAs('Main wallet', P1);
+    // These tests are about the welcome card and the empty state. A profile that skipped the check
+    // has the S0 identity row in the same slot (local state, design A3): hidden here with "Not now".
+    resetIdentityHidden();
+    await dismissIdentityCard(hashOf('Main wallet'), 'notStarted');
+  });
+
+  it('the switch is off', () => {
+    expect(DEMO_HOME).toBe(false);
+  });
+
+  it('a new wallet: no welcome card; the "Requests & Credentials" empty state and the "Profile created" row, no sample rows', async () => {
+    await recordWalletMade(hashOf('Main wallet'), 'created');
+    const renderer = await renderHome();
+
+    expect(has(renderer, 'home-welcome')).toBe(false);
+    expect(textOf(renderer)).not.toContain('Welcome to ValuMe');
+    expect(has(renderer, 'home-requests-empty')).toBe(true);
+    expect(textOf(renderer)).toContain('Profile created');
+    expectNoSamples(renderer);
+    act(() => renderer.unmount());
+  });
+
+  it('a record from a build with the welcome card (dismissed): the same Home', async () => {
+    await recordWalletMade(hashOf('Main wallet'), 'created');
+    const key = `valu.redesign.welcome.${hashOf('Main wallet')}`;
+    await AsyncStorage.setItem(key, JSON.stringify({...JSON.parse(await AsyncStorage.getItem(key)), dismissed: true}));
+    const renderer = await renderHome();
+
+    expect(has(renderer, 'home-welcome')).toBe(false);
+    expect(has(renderer, 'home-requests-empty')).toBe(true);
+    expect(textOf(renderer)).toContain('Profile created');
+    expectNoSamples(renderer);
+    act(() => renderer.unmount());
+  });
+
+  it('an account with no welcome record (made before the redesign): the empty state and "No activity yet."', async () => {
+    const renderer = await renderHome();
+
+    expect(has(renderer, 'home-requests-empty')).toBe(true);
+    expect(textOf(renderer)).toContain('No activity yet.');
+    expectNoSamples(renderer);
+    act(() => renderer.unmount());
+  });
+});
+
+const NOT_STARTED_REPLY = {reply: {success: true, data: {status: null, review: null}}};
+
+describe('Home identity row (one thing in the slot) and its sheet', () => {
+  const press = async (renderer, testID) => {
+    const node = renderer.root.find(n => n.props.testID === testID && typeof n.props.onPress === 'function');
+    await act(async () => node.props.onPress());
+  };
+  const sheet = testID => [...mockSheets].reverse().find(p => p.testID === testID);
+  const hash = () => hashOf('Main wallet');
+
+  beforeEach(async () => {
+    resetIdentityHidden();
+    resetIdentityCheckMemory();
+    mockSheets = [];
+    mockAttestation.mockReset();
+    mockLaunch.mockReset();
+    await seedAccounts([{name: 'Main wallet', password: P1}]);
+    await signInAs('Main wallet', P1);
+    await recordWalletMade(hashOf('Main wallet'), 'created');
+  });
+
+  it('a skipped check: the S0 row from local state, with no Valu request; one tap opens the sheet; "Not now" hides it until the next start', async () => {
+    let renderer = await renderHome();
+    expect(mockAttestation).not.toHaveBeenCalled();
+    expect(has(renderer, 'home-identity-row')).toBe(true);
+    expect(has(renderer, 'home-welcome')).toBe(false);
+    const row = renderer.root.find(n => n.props.testID === 'home-identity-row' && n.props.accessibilityRole === 'button');
+    expect(row.props.accessibilityLabel).toBe('Verify your identity, Free. It takes a few minutes.');
+    expect(row.props.accessibilityHint).toBe('Opens details');
+
+    await press(renderer, 'home-identity-row');
+    const open = sheet('home-identity-sheet');
+    expect(open.visible).toBe(true);
+    expect(open.title).toBe('Verify your identity');
+    expect(open.body).toBe('Get your HumanPass. It is free and takes a few minutes.');
+    // In a sheet the confirm button is blue, the second the dark button (Max, 2026-12-15).
+    expect(open.buttons.map(b => [b.label, b.variant])).toEqual([
+      ['Verify now', 'accent'],
+      ['Not now', 'subtle'],
+    ]);
+
+    await act(async () => open.buttons[1].onPress());
+    expect(sheet('home-identity-sheet').visible).toBe(false);
+    expect(has(renderer, 'home-identity-row')).toBe(false);
+    expect(has(renderer, 'home-requests-empty')).toBe(true);
+    act(() => renderer.unmount());
+
+    // Same app run: still hidden. Next start: back.
+    renderer = await renderHome();
+    expect(has(renderer, 'home-identity-row')).toBe(false);
+    act(() => renderer.unmount());
+    resetIdentityHidden();
+    renderer = await renderHome();
+    expect(has(renderer, 'home-identity-row')).toBe(true);
+    expect(mockAttestation).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
+
+  it('Verify now: the sheet closes, then the check opens; from then on Home reads Valu for this profile', async () => {
+    mockLaunch.mockResolvedValue({outcome: 'pending', status: 'Pending'});
+    // The read before the check (no check on the server yet), then the read after it.
+    mockAttestation.mockResolvedValueOnce(NOT_STARTED_REPLY);
+    mockAttestation.mockResolvedValue({
+      reply: {success: true, data: {status: 'VALU_POL_PENDING', review: {reviewStatus: 'pending', reviewAnswer: null, reviewRejectType: null, reasonCode: null}}},
+    });
+    let renderer = await renderHome();
+    await press(renderer, 'home-identity-row');
+    await act(async () => sheet('home-identity-sheet').buttons[0].onPress());
+    expect(sheet('home-identity-sheet').visible).toBe(false);
+    // The SDK screens open only once the sheet is gone.
+    expect(mockLaunch).not.toHaveBeenCalled();
+    await act(async () => sheet('home-identity-sheet').onDismiss());
+    expect(mockLaunch).toHaveBeenCalledTimes(1);
+    expect(await readIdentityStarted(hash())).toBe(true);
+    expect(textOf(renderer)).toContain('Identity check in review');
+    // Each read is bound to this profile and session (the request goes out for no other).
+    mockAttestation.mock.calls.forEach(([options]) =>
+      expect(options).toEqual({sessionScope: {sessionScoped: true, accountHash: hash(), sessionEpoch: store.getState().authentication.sessionEpoch || 0}}),
+    );
+    act(() => renderer.unmount());
+
+    // A new app start: the stored flag makes Home read Valu.
+    resetIdentityHidden();
+    resetIdentityCheckMemory();
+    const reads = mockAttestation.mock.calls.length;
+    renderer = await renderHome();
+    expect(mockAttestation.mock.calls.length).toBe(reads + 1);
+    expect(textOf(renderer)).toContain('Identity check in review');
+    act(() => renderer.unmount());
+  });
+
+  it('in review: the row says so; the sheet has no button (the app reads by itself)', async () => {
+    await markIdentityStarted(hash());
+    mockAttestation.mockResolvedValue({
+      reply: {success: true, data: {status: 'VALU_POL_PENDING', review: {reviewStatus: 'pending', reviewAnswer: null, reviewRejectType: null, reasonCode: null}}},
+    });
+    const renderer = await renderHome();
+    expect(textOf(renderer)).toContain('Identity check in review');
+    expect(textOf(renderer)).toContain('We tell you here when it is done.');
+    await press(renderer, 'home-identity-row');
+    expect(sheet('home-identity-sheet').visible).toBe(true);
+    expect(sheet('home-identity-sheet').buttons).toEqual([]);
+    act(() => renderer.unmount());
+  });
+
+  it('S4: Try again in the sheet opens the check again', async () => {
+    await markIdentityStarted(hash());
+    mockAttestation.mockResolvedValue({
+      reply: {success: true, data: {review: {reviewStatus: 'completed', reviewAnswer: 'RED', reviewRejectType: 'RETRY', reasonCode: 'selfie'}}},
+    });
+    mockLaunch.mockResolvedValue({outcome: 'pending', status: 'Pending'});
+    const renderer = await renderHome();
+    expect(textOf(renderer)).toContain('Check your ID again');
+    await press(renderer, 'home-identity-row');
+    const open = sheet('home-identity-sheet');
+    expect(open.body).toBe('Your face did not match your document.');
+    expect(open.buttons.map(b => [b.label, b.variant])).toEqual([['Try again', 'accent']]);
+    await act(async () => open.buttons[0].onPress());
+    await act(async () => sheet('home-identity-sheet').onDismiss());
+    expect(mockLaunch).toHaveBeenCalledTimes(1);
+    act(() => renderer.unmount());
+  });
+
+  it('S10: the check could not start: one blue Try again, no Close button (the handle closes it)', async () => {
+    mockAttestation.mockResolvedValue(NOT_STARTED_REPLY);
+    mockLaunch.mockRejectedValue(new Error('Payment not received'));
+    const renderer = await renderHome();
+    await press(renderer, 'home-identity-row');
+    await act(async () => sheet('home-identity-sheet').buttons[0].onPress());
+    await act(async () => sheet('home-identity-sheet').onDismiss());
+    const error = sheet('identity-error-sheet');
+    expect(error.visible).toBe(true);
+    expect(error.title).toBe('The identity check could not start');
+    expect(error.buttons.map(b => [b.label, b.variant])).toEqual([['Try again', 'accent']]);
+    act(() => renderer.unmount());
+  });
+
+  it('a profile that pressed Verify now: no row when the status cannot be read', async () => {
+    await markIdentityStarted(hash());
+    mockAttestation.mockRejectedValue(new Error('offline'));
+    const renderer = await renderHome();
+    expect(has(renderer, 'home-identity-row')).toBe(false);
+    expect(has(renderer, 'home-requests-empty')).toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  describe('S7 (proof ready): the HumanPass offer', () => {
+    const {resetHumanPassMemory} = require('../../credentials/humanPassOffer');
+    const {clearRequests} = require('../../credentials/credentialRequests');
+    const {describeCredential} = require('../../credentials/credentialFormat');
+    const {decodeHostedPacket, hostedBytes} = require('../../credentials/credentialOffer');
+    const humanPass = require('../../credentials/__tests__/fixtures/humanpass-none.json');
+    beforeEach(async () => {
+      resetIdentityCheckMemory();
+      resetHumanPassMemory();
+      clearRequests();
+      mockGetAttestation.mockClear();
+      mockCheckOffer.mockReset();
+      await markIdentityStarted(hash());
+      mockAttestation.mockResolvedValue({reply: {success: true, data: {status: 'VALU_POL_READY', identity: {linked: true}}}});
+    });
+
+    it('asks once for the HumanPass; a failed fetch keeps "Identity verified" and shows no server text; the next visit sends nothing', async () => {
+      let renderer = await renderHome();
+      expect(mockGetAttestation).toHaveBeenCalledTimes(1);
+      const [body, options] = mockGetAttestation.mock.calls[0];
+      expect(body).toEqual({credential: 'humanpass'});
+      expect(options.valuSessionScope).toEqual({sessionScoped: true, accountHash: hash(), sessionEpoch: expect.any(Number)});
+      expect(textOf(renderer)).toContain('Identity verified');
+      expect(textOf(renderer)).toContain('We are making your HumanPass.');
+      expect(textOf(renderer)).not.toContain('date of birth');
+      act(() => renderer.unmount());
+      // Back to Home within the retry gap: no second record on the server.
+      renderer = await renderHome();
+      expect(mockGetAttestation).toHaveBeenCalledTimes(1);
+      act(() => renderer.unmount());
+    });
+
+    it('shows the checked offer as a Pass card named HumanPass with the issuer; the identity row goes; a tap on the row opens Receive', async () => {
+      mockGetAttestation.mockResolvedValue({data: humanPass.deeplink});
+      const {mmrDescriptor, signatureData} = decodeHostedPacket(hostedBytes(humanPass.dataHex));
+      const card = {...describeCredential(mmrDescriptor), name: 'HumanPass', issuer: {iAddress: humanPass.issuer, name: 'ValuAttestation@'}};
+      mockCheckOffer.mockResolvedValue({phase: 'ready', result: {card, mmrDescriptor, signatureData}});
+      let renderer = await renderHome();
+      expect(mockGetAttestation).toHaveBeenCalledTimes(1);
+      expect(mockCheckOffer).toHaveBeenCalledTimes(1);
+      const text = textOf(renderer);
+      expect(has(renderer, 'home-requests')).toBe(true);
+      expect(text).toContain('ValuAttestation@');
+      expect(text).toContain('HumanPass');
+      // The tag of the card, as its own text.
+      expect(text.split('\n')).toContain('Pass');
+      expect(has(renderer, 'home-identity-row')).toBe(false);
+      // A row with no buttons: the row opens the sheet (Max, 2026-12-17).
+      expect(renderer.root.findAll(n => n.props.label === 'See more' || n.props.label === 'Dismiss')).toHaveLength(0);
+      const row = renderer.root.find(n => n.props.testID === 'home-request-open' && typeof n.props.onPress === 'function');
+      act(() => row.props.onPress());
+      expect(navigation.navigate).toHaveBeenCalledWith('RedesignReceiveCredential', {requestHex: expect.any(String)});
+      act(() => renderer.unmount());
+      // The card is open: the next visit sends nothing.
+      renderer = await renderHome();
+      expect(mockGetAttestation).toHaveBeenCalledTimes(1);
+      act(() => renderer.unmount());
+    });
+  });
+
+  // Review 2026-12-15: a check started in the old UI (or before this build) has no Verify now flag,
+  // so Home shows S0 from local state. Verify now reads the server first.
+  it('Verify now on S0 when the server already has a check: shows its state and does not open the SDK', async () => {
+    mockAttestation.mockResolvedValue({
+      reply: {success: true, data: {status: 'VALU_POL_PENDING', review: {reviewStatus: 'pending', reviewAnswer: null, reviewRejectType: null, reasonCode: null}}},
+    });
+    const renderer = await renderHome();
+    expect(mockAttestation).not.toHaveBeenCalled();
+    expect(textOf(renderer)).toContain('Verify your identity');
+    await press(renderer, 'home-identity-row');
+    await act(async () => sheet('home-identity-sheet').buttons[0].onPress());
+    await act(async () => sheet('home-identity-sheet').onDismiss());
+    expect(mockAttestation).toHaveBeenCalledTimes(1);
+    expect(mockLaunch).not.toHaveBeenCalled();
+    expect(textOf(renderer)).toContain('Identity check in review');
+    expect(textOf(renderer)).not.toContain('Verify your identity');
+    expect(sheet('identity-error-sheet')?.visible).not.toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('Verify now on S0: the status cannot be read: the error sheet, and no SDK', async () => {
+    mockAttestation.mockRejectedValue(new Error('offline'));
+    const renderer = await renderHome();
+    await press(renderer, 'home-identity-row');
+    await act(async () => sheet('home-identity-sheet').buttons[0].onPress());
+    await act(async () => sheet('home-identity-sheet').onDismiss());
+    expect(mockLaunch).not.toHaveBeenCalled();
+    expect(sheet('identity-error-sheet').visible).toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('while the check starts the row does not open its sheet again; it stays focusable and says busy', async () => {
+    mockAttestation.mockResolvedValue(NOT_STARTED_REPLY);
+    let finish;
+    mockLaunch.mockImplementation(() => new Promise(resolve => (finish = resolve)));
+    const renderer = await renderHome();
+    const row = () => renderer.root.find(n => n.props.testID === 'home-identity-row' && n.props.accessibilityRole === 'button');
+    expect(row().props.accessibilityState).toEqual({busy: false});
+    await press(renderer, 'home-identity-row');
+    await act(async () => sheet('home-identity-sheet').buttons[0].onPress());
+    expect(sheet('home-identity-sheet').visible).toBe(false);
+
+    // The sheet still slides out: a tap on the row does not open it again.
+    expect(row().props.accessibilityState).toEqual({busy: true});
+    expect(row().props.accessibilityLabel).toBe('Verify your identity, Free. It takes a few minutes.');
+    expect(row().props.onPress).toBeUndefined();
+    expect(has(renderer, 'home-identity-row-busy')).toBe(true);
+    await act(async () => row().props.onPress?.());
+    expect(sheet('home-identity-sheet').visible).toBe(false);
+
+    // The sheet is gone, the token loads (the SDK screens are not open yet): still busy.
+    await act(async () => sheet('home-identity-sheet').onDismiss());
+    expect(mockLaunch).toHaveBeenCalledTimes(1);
+    expect(row().props.accessibilityState).toEqual({busy: true});
+    await act(async () => row().props.onPress?.());
+    expect(sheet('home-identity-sheet').visible).toBe(false);
+
+    // The check settled: the row opens its sheet again.
+    await act(async () => finish({outcome: 'incomplete', status: 'Incomplete'}));
+    expect(row().props.accessibilityState).toEqual({busy: false});
+    expect(has(renderer, 'home-identity-row-busy')).toBe(false);
+    await press(renderer, 'home-identity-row');
+    expect(sheet('home-identity-sheet').visible).toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('S5 rejected for good: the only button is a quiet "Hide" text button; it hides the row for this profile for good', async () => {
+    const {clearIdentityRecord} = require('../../state/identityState');
+    await markIdentityStarted(hash());
+    mockAttestation.mockResolvedValue({
+      reply: {success: true, data: {review: {reviewStatus: 'completed', reviewAnswer: 'RED', reviewRejectType: 'FINAL', reasonCode: null}}},
+    });
+    let renderer = await renderHome();
+    expect(textOf(renderer)).toContain('We could not verify your identity');
+    await press(renderer, 'home-identity-row');
+    const open = sheet('home-identity-sheet');
+    expect(open.buttons.map(b => [b.label, b.variant])).toEqual([['Hide', 'text']]);
+    await act(async () => open.buttons[0].onPress());
+    expect(sheet('home-identity-sheet').visible).toBe(false);
+    expect(has(renderer, 'home-identity-row')).toBe(false);
+    act(() => renderer.unmount());
+
+    // A new app start: still hidden (stored for this profile).
+    resetIdentityHidden();
+    resetIdentityCheckMemory();
+    renderer = await renderHome();
+    expect(textOf(renderer)).not.toContain('We could not verify your identity');
+    expect(has(renderer, 'home-identity-row')).toBe(false);
+    act(() => renderer.unmount());
+
+    // The identity memory of the profile is cleared (removal, name reuse): the row comes back.
+    await clearIdentityRecord(hash());
+    await markIdentityStarted(hash());
+    renderer = await renderHome();
+    expect(has(renderer, 'home-identity-row')).toBe(true);
+    act(() => renderer.unmount());
+  });
+});
+
+
+// Done status rows (Max, 2026-12-16): the ready Valu ID row goes once it was shown on Home (stored
+// at the first showing, kept for that visit), or at once by its close button; "Valu ID ready"
+// stays in Activity. "Verify your identity" closes as "Not now". In-progress rows have no close.
+describe('Home rows: close button and auto-clear', () => {
+  const {readProfileLook, resetProfileLookCache, writeValuId} = require('../../state/profileLook');
+  const FQN = 'bob_stones_4821.valuid@';
+  const hash = () => hashOf('Main wallet');
+  const closeOf = (renderer, testID) => renderer.root.findAll(n => n.props.testID === `${testID}-close` && typeof n.props.onPress === 'function')[0];
+  // The close motion (fade, then fold) runs on timers.
+  const pressClose = async (renderer, testID) => {
+    const node = closeOf(renderer, testID);
+    await act(async () => node.props.onPress());
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 700));
+    });
+  };
+
+  beforeEach(async () => {
+    resetIdentityHidden();
+    resetIdentityCheckMemory();
+    mockSheets = [];
+    mockAttestation.mockReset();
+    await seedAccounts([{name: 'Main wallet', password: P1}]);
+    await signInAs('Main wallet', P1);
+    await recordWalletMade(hash(), 'created');
+    resetProfileLookCache();
+  });
+  const ready = extra =>
+    writeValuId(hash(), {fqn: FQN, label: 'bob_stones_4821', identityAddress: 'iAddr', status: 'registered', claimedAt: Date.now() - 60000, readyAt: Date.now() - 30000, ...extra});
+
+  it('ready: shown once, stored as seen, stays for this visit; the next visit has no row; Activity keeps "Valu ID ready"', async () => {
+    await ready();
+    let renderer = await renderHome();
+    expect(has(renderer, 'home-valu-id-row')).toBe(true);
+    expect(closeOf(renderer, 'home-valu-id-row').props.accessibilityLabel).toBe('Dismiss, Your Valu ID is ready');
+    expect((await readProfileLook(hash())).valuId.seen).toBe(true);
+    expect(textOf(renderer)).toContain('Valu ID ready');
+    act(() => renderer.unmount());
+
+    renderer = await renderHome();
+    expect(has(renderer, 'home-valu-id-row')).toBe(false);
+    expect(textOf(renderer)).toContain('Valu ID ready');
+    act(() => renderer.unmount());
+  });
+
+  it('ready under the first-funds sheet: not stored as seen (not shown yet)', async () => {
+    await ready();
+    const backupState = require('../../state/backupState');
+    const spy = jest.spyOn(backupState, 'backupPrompt').mockReturnValue('sheet');
+    const renderer = await renderHome();
+    expect([...mockSheets].reverse().find(p => p.testID === 'home-funds-sheet').visible).toBe(true);
+    expect((await readProfileLook(hash())).valuId.seen).toBe(false);
+    spy.mockRestore();
+    act(() => renderer.unmount());
+  });
+
+  it('ready: the close button removes the row at once and stores it', async () => {
+    await ready();
+    const renderer = await renderHome();
+    await pressClose(renderer, 'home-valu-id-row');
+    expect(has(renderer, 'home-valu-id-row')).toBe(false);
+    expect((await readProfileLook(hash())).valuId.seen).toBe(true);
+    expect(textOf(renderer)).toContain('Valu ID ready');
+    act(() => renderer.unmount());
+  });
+
+  it('in progress: no close button, never stored as seen', async () => {
+    await writeValuId(hash(), {fqn: FQN, label: 'bob_stones_4821', identityAddress: 'iAddr', status: 'registering', claimedAt: Date.now()});
+    const renderer = await renderHome();
+    expect(has(renderer, 'home-valu-id-row')).toBe(true);
+    expect(closeOf(renderer, 'home-valu-id-row')).toBeUndefined();
+    expect(textOf(renderer)).not.toContain('Valu ID ready');
+    act(() => renderer.unmount());
+  });
+
+  it('"Verify your identity": the close button does what "Not now" does (until the next start)', async () => {
+    let renderer = await renderHome();
+    expect(has(renderer, 'home-identity-row')).toBe(true);
+    const close = closeOf(renderer, 'home-identity-row');
+    expect(close.props.accessibilityLabel).toBe('Dismiss, Verify your identity');
+    expect(close.props.accessibilityHint).toMatch(/next time you open the app/);
+    await pressClose(renderer, 'home-identity-row');
+    expect(has(renderer, 'home-identity-row')).toBe(false);
+    act(() => renderer.unmount());
+    renderer = await renderHome();
+    expect(has(renderer, 'home-identity-row')).toBe(false);
+    act(() => renderer.unmount());
+    resetIdentityHidden();
+    renderer = await renderHome();
+    expect(has(renderer, 'home-identity-row')).toBe(true);
+    act(() => renderer.unmount());
+  });
+});

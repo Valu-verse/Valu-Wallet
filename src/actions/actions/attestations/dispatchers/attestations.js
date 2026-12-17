@@ -1,19 +1,81 @@
 import store from "../../../../store"
-import { deleteAttestationDataForUser, loadAttestationDataForUser, storeAttestationDataForUser, clearCorruptedAttestationDataForUser } from "../../../../utils/nativeStore/attestationDataStorage"
+import { deleteAttestationDataForUser, loadAttestationDataForUser, storeAttestationDataForUser, clearCorruptedAttestationDataForUser, updateAttestationDataForUser } from "../../../../utils/nativeStore/attestationDataStorage"
 import { requestPassword } from "../../../../utils/auth/authBox"
 import { encryptkey, decryptkey } from "../../../../utils/seedCrypt"
 import { setAttestationData } from "../creators/attestations"
+import { captureSessionScope, scopeSessionAction, sessionScopeIsCurrent } from "../../updates/sessionRequests"
+
+// The session of this account when a save starts. Its result reaches the store only while that
+// session is still the open one: a save that ends after a switch, a lock or a password change
+// never shows the data of a closed account (or an older session) in the store.
+const scopeOf = accountHash => captureSessionScope(store.getState(), accountHash)
+const dispatchIfCurrent = (scope, action) => {
+  if (sessionScopeIsCurrent(store.getState(), scope)) store.dispatch(action)
+}
 
 export const saveEncryptedAttestationDataForUser = async (encryptedData = {}, accountHash) => {  
+  const scope = scopeOf(accountHash)
   const attestationData = await storeAttestationDataForUser(encryptedData, accountHash)
-  store.dispatch(setAttestationData(encryptedData))
+  dispatchIfCurrent(scope, setAttestationData(encryptedData))
   return attestationData
 }
 
 export const clearEncryptedAttestationDataForUser = async (accountHash) => {  
+  const scope = scopeOf(accountHash)
   const attestationData = await deleteAttestationDataForUser(accountHash)
-  store.dispatch(setAttestationData({}))
+  dispatchIfCurrent(scope, setAttestationData({}))
   return attestationData
+}
+
+// Encrypts one data type of the open account and writes it, all under the attestation file lock:
+// the password is read there, so a password change (which holds the same lock until the new
+// session password is in place) either re-encrypts this write or runs before it. When the account
+// is not the open one at that moment, nothing is written. build(existingTypeData) returns the data.
+// merge: build gets the existing data. When that data does not decrypt or parse, nothing is
+// written: a merge must never replace stored data it could not read (code ATTESTATIONS_UNREADABLE).
+// A replace (merge false) sets the whole type and does not need the old data.
+const writeAttestationType = async (accountHash, dataType, build, {merge = false} = {}) => {
+  const scope = scopeOf(accountHash)
+  let result
+  const entry = await updateAttestationDataForUser(accountHash, async current => {
+    const now = store.getState().authentication
+    if (now.activeAccount?.accountHash !== accountHash || now.signedIn !== true) {
+      throw new Error('The account is not open')
+    }
+    const password = await requestPassword(captureSessionScope(store.getState(), accountHash))
+    let existingTypeData = {}
+    if (merge && current[dataType]) {
+      let readable = false
+      try {
+        const decryptedExisting = decryptkey(password, current[dataType])
+        if (decryptedExisting !== false) {
+          const parsed = JSON.parse(decryptedExisting)
+          if (parsed === null || typeof parsed === 'object') {
+            existingTypeData = parsed || {}
+            readable = true
+          }
+        }
+      } catch (decryptError) {
+        readable = false
+      }
+      if (!readable) {
+        // No parser text: it can quote the decrypted data.
+        console.warn(`Existing ${dataType} data could not be read; nothing written`)
+        throw Object.assign(new Error('The stored credentials could not be read, so nothing was saved'), {code: 'ATTESTATIONS_UNREADABLE'})
+      }
+    }
+    result = build(existingTypeData)
+    const jsonString = JSON.stringify(result)
+    if (!jsonString || jsonString === 'undefined' || jsonString === 'null') {
+      throw new Error('Failed to stringify attestation data or resulted in invalid JSON')
+    }
+    return {...current, [dataType]: await encryptkey(password, jsonString)}
+  })
+  // Stored for its account. A caller of a closed account (or an older session) is told, so it does
+  // not go on with its result (for example into the deeplink state of the next account).
+  if (!sessionScopeIsCurrent(store.getState(), scope)) throw new Error('The account changed')
+  store.dispatch(setAttestationData(entry))
+  return result
 }
 
 export const modifyAttestationDataForUser = async (data = {}, dataType, accountHash) => {
@@ -26,52 +88,16 @@ export const modifyAttestationDataForUser = async (data = {}, dataType, accountH
       throw new Error('Data type is required');
     }
     
-    let attestationData = {...(await loadAttestationDataForUser(accountHash))}
-    
     // Validate data before stringifying
     if (data === null || data === undefined) {
       throw new Error('Data cannot be null or undefined');
     }
     
-    // Get password once and reuse it
-    const password = await requestPassword();
-    
-    // Get existing data for this dataType and merge with new data
-    let existingTypeData = {};
-    if (attestationData[dataType]) {
-      try {
-        const decryptedExisting = decryptkey(password, attestationData[dataType]);
-        if (decryptedExisting !== false) {
-          existingTypeData = JSON.parse(decryptedExisting);
-        }
-      } catch (decryptError) {
-        console.warn(`Failed to decrypt/parse existing ${dataType} data, starting fresh:`, decryptError.message);
-        existingTypeData = {};
-      }
-    }
-    
     // Merge new data with existing data (new data takes precedence for duplicate keys)
-    const mergedData = { ...existingTypeData, ...data };
-    
-    const jsonString = JSON.stringify(mergedData);
-    if (!jsonString || jsonString === 'undefined' || jsonString === 'null') {
-      throw new Error('Failed to stringify attestation data or resulted in invalid JSON');
-    }
-    
-    // Verify we can parse it back
-    try {
-      JSON.parse(jsonString);
-    } catch (parseError) {
-      throw new Error(`Data produces invalid JSON: ${parseError.message}`);
-    }
-    
-    attestationData[dataType] = await encryptkey(password, jsonString)
-    await saveEncryptedAttestationDataForUser(attestationData, accountHash)
-
-    return mergedData
+    return await writeAttestationType(accountHash, dataType, existingTypeData => ({ ...existingTypeData, ...data }), { merge: true })
   } catch (error) {
     console.error('Error in modifyAttestationDataForUser:', error.message);
-    throw new Error(`Failed to modify attestation data: ${error.message}`);
+    throw Object.assign(new Error(`Failed to modify attestation data: ${error.message}`), {code: error.code});
   }
 }
 
@@ -85,15 +111,10 @@ export const replaceAttestationDataForUser = async (data = {}, dataType, account
       throw new Error('Data type is required');
     }
     
-    let attestationData = {...(await loadAttestationDataForUser(accountHash))}
-    
     // Validate data before stringifying
     if (data === null || data === undefined) {
       throw new Error('Data cannot be null or undefined');
     }
-    
-    // Get password once and reuse it
-    const password = await requestPassword();
     
     // Add timestamps to attestations that don't have them
     const dataWithTimestamps = {};
@@ -123,44 +144,39 @@ export const replaceAttestationDataForUser = async (data = {}, dataType, account
     });
     
     // Replace the entire data for this dataType (no merging)
-    const jsonString = JSON.stringify(dataWithTimestamps);
-    if (!jsonString || jsonString === 'undefined' || jsonString === 'null') {
-      throw new Error('Failed to stringify attestation data or resulted in invalid JSON');
-    }
-    
-    // Verify we can parse it back
-    try {
-      JSON.parse(jsonString);
-    } catch (parseError) {
-      throw new Error(`Data produces invalid JSON: ${parseError.message}`);
-    }
-    
-    attestationData[dataType] = await encryptkey(password, jsonString)
-    await saveEncryptedAttestationDataForUser(attestationData, accountHash)
-
-    return dataWithTimestamps
+    return await writeAttestationType(accountHash, dataType, () => dataWithTimestamps)
   } catch (error) {
     console.error('Error in replaceAttestationDataForUser:', error.message);
     throw new Error(`Failed to replace attestation data: ${error.message}`);
   }
 }
 
-export const initAttestationDataForUser = async (accountHash) => {
-  try {
-    const attestationData = await loadAttestationDataForUser(accountHash)
-    store.dispatch(setAttestationData(attestationData))
-    return attestationData
-  } catch (error) {
-    console.error('Failed to initialize attestation data, attempting to clear corrupted data:', error.message);
-    const cleared = await clearCorruptedAttestationDataForUser(accountHash);
-    if (cleared) {
-      const defaultData = { attestations_provisioned: null };
-      store.dispatch(setAttestationData(defaultData))
-      return defaultData;
-    } else {
-      throw error;
-    }
-  }
+// Changes one data type of the open account from the stored data as it is under the file lock
+// (never from a list a screen read earlier: a credential accepted since then stays). build(existing)
+// returns the new data of the type. Stored data that does not decrypt or parse: nothing is written
+// (ATTESTATIONS_UNREADABLE). Returns the new data.
+export const updateAttestationTypeForUser = async (accountHash, dataType, build) => {
+  if (!accountHash) throw new Error('Account hash is required')
+  if (!dataType) throw new Error('Data type is required')
+  return writeAttestationType(accountHash, dataType, build, { merge: true })
+}
+
+// Removes keys from one data type of the open account (see updateAttestationTypeForUser).
+export const removeAttestationKeysForUser = (keys = [], dataType, accountHash) =>
+  updateAttestationTypeForUser(accountHash, dataType, existingTypeData => {
+    const next = { ...existingTypeData }
+    for (const key of keys) delete next[key]
+    return next
+  })
+
+// scope: the session of the account load (initializeAccountData); the entry reaches the store only
+// while it is the open one, so a read that ends after a switch or a lock never shows this account's
+// entry to the next one. loadAttestationDataForUser does not throw (a file that cannot be read gives
+// the default and stays as it is); any other error is passed on and never removes stored data.
+export const initAttestationDataForUser = async (accountHash, scope = scopeOf(accountHash)) => {
+  const attestationData = await loadAttestationDataForUser(accountHash)
+  dispatchIfCurrent(scope, scopeSessionAction(setAttestationData(attestationData), scope))
+  return attestationData
 }
 
 export const clearCorruptedAttestationData = async (accountHash) => {

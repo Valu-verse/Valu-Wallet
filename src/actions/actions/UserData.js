@@ -17,7 +17,11 @@ import {
   setUserTestnetOverrides,
   setUserHideSeedWarnings,
   updateUsers,
+  assertProfileNameFree,
 } from '../../utils/asyncStore/asyncStore';
+import {deleteAttestationDataForUser} from '../../utils/nativeStore/attestationDataStorage';
+import {clearIdentityRecord} from '../../redesign/state/identityState';
+import {clearProfileLook} from '../../redesign/state/profileLook';
 import {deriveKeyPair} from '../../utils/keys';
 import {decryptkey, encryptkey} from '../../utils/seedCrypt';
 import {hashAccountId} from '../../utils/crypto/hash';
@@ -82,6 +86,27 @@ const assertRequestSessionCurrent = (sessionScope, requestContext) => {
   }
 };
 
+// After the account record is gone: its attestations and its identity check memory (the Verify now
+// flag, a hidden row, a kept SDK outcome) go too. A failure is logged; the account stays removed,
+// and addUser removes them before an account with this name is made again.
+const removeAttestationsOfDeletedAccount = async accountHash => {
+  try {
+    await deleteAttestationDataForUser(accountHash);
+  } catch (error) {
+    console.warn('The attestations of the removed account could not be removed');
+  }
+  try {
+    await clearIdentityRecord(accountHash);
+  } catch (error) {
+    console.warn('The identity check memory of the removed account could not be removed');
+  }
+  try {
+    await clearProfileLook(accountHash);
+  } catch (error) {
+    console.warn('The profile look of the removed account could not be removed');
+  }
+};
+
 export const addUser = async (
   userName,
   seeds,
@@ -91,8 +116,22 @@ export const addUser = async (
   keyDerivationVersion = KEY_DERIVATION_VERSION,
   disabledServices = SERVICES_DISABLED_DEFAULT,
   testnetOverrides = {},
+  // Redesign Add account: {passwordOf, publicId} (see storeUser). deviceLock: option B (the
+  // password is the phone lock secret).
+  extra = {},
 ) => {
   const sessionScope = captureSessionScope(store.getState());
+  // The account hash comes from the name: attestations stored under it belong to a removed account
+  // with this name, never to the new one. A name that is taken changes nothing (checked first).
+  // When they cannot be removed, the account is not made. A damaged file with no complete copy
+  // reads as empty (no entry), and nothing is written.
+  await assertProfileNameFree(userName);
+  await deleteAttestationDataForUser(hashAccountId(userName));
+  // The same for the identity check memory of a removed account with this name (the Verify now
+  // flag would sign the new profile in to Valu; a hidden row would stay hidden).
+  await clearIdentityRecord(hashAccountId(userName));
+  // The look (shown name, icon, photo) of a removed account with this name.
+  await clearProfileLook(hashAccountId(userName));
   const res = await storeUser(
     {
       seeds,
@@ -102,6 +141,9 @@ export const addUser = async (
       keyDerivationVersion,
       disabledServices,
       testnetOverrides,
+      passwordOf: extra.passwordOf,
+      publicId: extra.publicId,
+      deviceLock: extra.deviceLock === true,
     },
     users,
   )
@@ -239,7 +281,9 @@ export const setTestnetOverrides = async (accountHash, testnetOverrides) => {
   });
 };
 
-export const deleteProfile = async (account, dispatch) => {
+// options.refuseLast (redesign): the storage refuses to remove the last account (also, with
+// keepOpenableWith, the last one that this password opens).
+export const deleteProfile = async (account, dispatch, options = {}) => {
   const sessionScope = captureSessionScope(
     store.getState(),
     account.accountHash,
@@ -280,6 +324,7 @@ export const deleteProfile = async (account, dispatch) => {
   }
 
   let teardownError = null;
+  let accountDeleted = false;
 
   // Close/erase every native resource using the profile owner's captured
   // accountHash. This remains targeted even if another profile signs in.
@@ -298,24 +343,56 @@ export const deleteProfile = async (account, dispatch) => {
       console.warn(error);
     }
 
-    try {
-      await removeExistingCoin(
-        null,
-        account.id,
-        dispatchForAccount,
-        true,
-        {...teardownContext, skipTeardown: true},
-      );
-    } catch (error) {
-      teardownError = error;
-      console.warn(error);
+    // Redesign (refuseLast): the account record goes first, in its journal, and its coin list after
+    // it. A stop in between leaves coin entries of a removed account, never an account without coins.
+    if (options.refuseLast === true && !teardownError) {
+      let remainingAccounts;
+      try {
+        remainingAccounts = await deleteUser(account.accountHash, {
+          refuseLast: true,
+          assertOwner: options.assertOwner,
+          keepOpenableWith: options.keepOpenableWith,
+        });
+        accountDeleted = true;
+        await removeAttestationsOfDeletedAccount(account.accountHash);
+      } catch (error) {
+        // The account stays, with its coins. The finally block rethrows; it never retries the
+        // removal without the last-account rule.
+        teardownError = error;
+      }
+      if (accountDeleted) {
+        try {
+          dispatchForAccount(setAccounts(remainingAccounts));
+        } catch (error) {
+          console.warn(error);
+        }
+      }
+    }
+
+    // With refuseLast, the coins go only after the account record is gone.
+    if (options.refuseLast !== true || accountDeleted) {
+      try {
+        await removeExistingCoin(
+          null,
+          account.id,
+          dispatchForAccount,
+          true,
+          {...teardownContext, skipTeardown: true},
+        );
+      } catch (error) {
+        if (!accountDeleted) teardownError = error;
+        console.warn(error);
+      }
     }
   } finally {
     clearDlightTeardownSeed(teardownContext);
     dlightSeed = null;
 
-    if (!teardownError) {
+    if (accountDeleted) {
+      // Done above.
+    } else if (!teardownError) {
       const remainingAccounts = await deleteUser(account.accountHash);
+      await removeAttestationsOfDeletedAccount(account.accountHash);
 
       try {
         dispatchForAccount(setAccounts(remainingAccounts));
@@ -480,6 +557,8 @@ export const authenticateAccount = async (
               keys: _keys,
               paymentMethods: {},
               biometry: account.biometry ? true : false,
+              // "Lock your wallet" (option B): the session password is the phone lock secret.
+              deviceLock: account.deviceLock === true,
               hideSeedWarnings: !!(account.hideSeedWarnings),
               keyDerivationVersion:
                 account.keyDerivationVersion == null
