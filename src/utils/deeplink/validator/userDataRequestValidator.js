@@ -48,9 +48,12 @@ export const validateUserDataRequestVDXFObject = (request, detailIndex) => {
     throw new Error("Invalid encryptResponseToAddress for credential user data request.");
   }
 
+  // COLLECTION: one whole record per search entry (library meaning), so it names no single fields,
+  // like FULL_DATA.
   const partial = details.dataType.eq(UserDataRequestDetails.PARTIAL_DATA);
-  if (!details.dataType.eq(UserDataRequestDetails.FULL_DATA) && !partial) {
-    throw new Error("Only full or partial credential data requests are supported on mobile.");
+  const collection = details.dataType.eq(UserDataRequestDetails.COLLECTION);
+  if (!details.dataType.eq(UserDataRequestDetails.FULL_DATA) && !partial && !collection) {
+    throw new Error("Only full, partial or collection credential data requests are supported on mobile.");
   }
 
   // PARTIAL_DATA names the fields that may leave the wallet; FULL_DATA names none. A request that
@@ -67,7 +70,7 @@ export const validateUserDataRequestVDXFObject = (request, detailIndex) => {
       throw new Error("A partial data request names the same field twice.");
     }
   } else if (details.hasRequestedKeys()) {
-    throw new Error("A full data request must not name single fields.");
+    throw new Error(collection ? "A collection data request must not name single fields." : "A full data request must not name single fields.");
   }
 
   // The request ID is copied into the response: only an i-address, as the contract sets it.

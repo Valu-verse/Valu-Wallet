@@ -22,7 +22,7 @@ import {validateUserDataRequestVDXFObject} from '../../../utils/deeplink/validat
 import {decodeHostedPacket, hostedBytes} from '../credentialOffer';
 import {buildStoreEntry, listCredentials} from '../credentialStore';
 import {describeCredential, RECIPIENT_KEY} from '../credentialFormat';
-import {buildShareResponse, describeAsk, sentLeavesCarrySalts, sharedFields, sharedMmrDescriptor, shareCandidates} from '../shareResponse';
+import {buildShareResponse, collectionItems, describeAsk, sentLeavesCarrySalts, sharedFields, sharedMmrDescriptor, shareCandidates} from '../shareResponse';
 
 const passport = require('./fixtures/uk-passport-none.json');
 const partialAsk = require('./fixtures/first-last-name-attestation-partial.json');
@@ -100,9 +100,13 @@ describe('partial share request validation', () => {
     expect(() => validate(labRequest())).not.toThrow();
   });
 
-  it('refuses CLAIM requests and COLLECTION requests', () => {
+  it('refuses CLAIM requests, and COLLECTION requests that name single fields', () => {
     expect(() => validate(requestWith({requestType: UserDataRequestDetails.CLAIM}))).toThrow('Only credential user data requests');
-    expect(() => validate(requestWith({dataType: UserDataRequestDetails.COLLECTION}))).toThrow('Only full or partial');
+    expect(() => validate(requestWith({dataType: UserDataRequestDetails.COLLECTION}))).toThrow('collection data request must not name single fields');
+  });
+
+  it('accepts a COLLECTION request (one whole record per search entry)', () => {
+    expect(() => validate(requestWith({dataType: UserDataRequestDetails.COLLECTION, requestedKeys: undefined}))).not.toThrow();
   });
 
   it('refuses a partial request without fields, with a field twice, and a full request with fields', () => {
@@ -730,5 +734,58 @@ describe('share sheet words', () => {
     const b = `bb${'00'.repeat(40)}12345678`;
     expect(requestTestId(a)).not.toBe(requestTestId(b));
     expect(requestTestId(a)).toBe(requestTestId(a));
+  });
+});
+
+// COLLECTION (library meaning: one record per search entry, each whole). A Valu form asks for a
+// pass and several claims in one request; the wallet sends one DataResponse per record it holds.
+describe('collection share', () => {
+  const collectionAsk = searchDataKey =>
+    requestWith({dataType: UserDataRequestDetails.COLLECTION, requestedKeys: undefined, searchDataKey});
+  const byTitle = title => ({[ATTESTATION_NAME.vdxfid]: Buffer.from(title, 'utf8')});
+  const pick = request => {
+    const detail = detailOf(request);
+    const s = store();
+    const found = shareCandidates({detail, storeData: s, items: listCredentials(s, NOW), identityID: HOLDER, now: NOW});
+    return collectionItems({detail, storeData: s, candidates: found});
+  };
+  const recordsOf = response => {
+    const back = new GenericResponse();
+    back.fromBuffer(response.toBuffer(), 0);
+    return back.details.map(d => {
+      const uni = new VdxfUniValue();
+      uni.fromBuffer(Buffer.from(d.data.data.objectdata));
+      return uni.values.find(v => v[MMRDescriptorKey.vdxfid])[MMRDescriptorKey.vdxfid];
+    });
+  };
+
+  it('is supported, names no single fields, and sends every field', () => {
+    const ask = describeAsk(detailOf(collectionAsk([byTitle(TITLE)])));
+    expect(ask).toMatchObject({supported: true, collection: true, partial: false, requested: []});
+  });
+
+  it('picks one record per search entry it holds, leaves out an entry it does not hold, and sends an item once', () => {
+    expect(pick(collectionAsk([byTitle(TITLE), byTitle('A pass this wallet does not hold')])).map(i => i.card.name)).toEqual([TITLE]);
+    expect(pick(collectionAsk([byTitle(TITLE), {[IDENTITY_FIRSTNAME.vdxfid]: Buffer.from('Alex', 'utf8')}]))).toHaveLength(1);
+    expect(pick(collectionAsk([byTitle('A pass this wallet does not hold')]))).toEqual([]);
+  });
+
+  it('answers with one whole DataResponse per record, in order', () => {
+    const request = collectionAsk([byTitle(TITLE), byTitle(TITLE)]);
+    const hex = store()[Object.keys(store())[0]].data;
+    const response = buildShareResponse({request, storedHexes: [hex, hex], systemID: TESTNET, identityID: HOLDER});
+    const records = recordsOf(response);
+    expect(records).toHaveLength(2);
+    // Whole: every stored leaf goes, as for FULL_DATA.
+    const {mmrDescriptor} = decodeHostedPacket(hostedBytes(passport.dataHex));
+    records.forEach(mmr => expect(mmr.toBuffer().equals(mmrDescriptor.toBuffer())).toBe(true));
+    expect(response.details.every(d => d.data.requestID.toIAddress() === detailOf(request).requestID.toIAddress())).toBe(true);
+  });
+
+  it('sends several records only for COLLECTION', () => {
+    const hex = store()[Object.keys(store())[0]].data;
+    const full = requestWith({dataType: UserDataRequestDetails.FULL_DATA, requestedKeys: undefined});
+    expect(() => buildShareResponse({request: full, storedHexes: [hex, hex], systemID: TESTNET, identityID: HOLDER})).toThrow('cannot answer');
+    expect(() => buildShareResponse({request: collectionAsk([byTitle(TITLE)]), storedHexes: [], systemID: TESTNET, identityID: HOLDER})).toThrow('cannot answer');
   });
 });

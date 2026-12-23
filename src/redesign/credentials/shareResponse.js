@@ -1,6 +1,7 @@
 // Share pass and credentials (UserDataRequest), as the partial sharing contract sets it:
-//  - ATTESTATION or CREDENTIAL requests, FULL_DATA or PARTIAL_DATA (the request validator);
-//  - one stored credential or pass, as [MMRDescriptor, SignatureData] (the shape an issuer hosts).
+//  - ATTESTATION or CREDENTIAL requests, FULL_DATA, PARTIAL_DATA or COLLECTION (the request validator);
+//  - one stored credential or pass, as [MMRDescriptor, SignatureData] (the shape an issuer hosts);
+//    COLLECTION: one such record per search entry, each whole (collectionItems below).
 //    FULL_DATA: the stored descriptor unchanged. PARTIAL_DATA: the same root and the full vector of
 //    salted leaf hashes (the proof), with only the leaves of the requested keys; the issuer signature
 //    record rebuilt from its parsed parts, which must equal the stored bytes. Rule: every byte that
@@ -42,7 +43,7 @@ export const userDataDetailOf = request =>
   (request?.details || []).find(d => d instanceof UserDataRequestOrdinalVDXFObject)?.data ?? null;
 
 export const isPartialAsk = detail => detail?.dataType?.eq?.(UserDataRequestDetails.PARTIAL_DATA) ?? false;
-const isCollectionAsk = detail => detail?.dataType?.eq?.(UserDataRequestDetails.COLLECTION) ?? false;
+export const isCollectionAsk = detail => detail?.dataType?.eq?.(UserDataRequestDetails.COLLECTION) ?? false;
 // ATTESTATION, or CREDENTIAL with the same meaning (the request validator); CLAIM is not answered.
 const answerableType = detail =>
   !!(detail?.requestType?.eq?.(UserDataRequestDetails.ATTESTATION) || detail?.requestType?.eq?.(UserDataRequestDetails.CREDENTIAL));
@@ -87,7 +88,9 @@ export function describeAsk(detail) {
     labels: [...new Set(partial ? requested : keys)].map(shareLabel),
     criteria,
     partial,
-    supported: !unreadable && answerableType(detail) && !isCollectionAsk(detail) && (!partial || requested.length > 0),
+    // COLLECTION names no single fields (the request validator): each record goes whole.
+    collection: isCollectionAsk(detail),
+    supported: !unreadable && answerableType(detail) && (!partial || requested.length > 0),
     // The User Data `signer`: the issuer the credential must be signed by. It filters credentials,
     // not the answering ID.
     issuerID: detail.hasSigner?.() && detail.signer ? detail.signer.toIAddress() : null,
@@ -585,7 +588,8 @@ export function shareCandidates({detail, storeData, items, identityID, names, no
 export function itemsAnsweringAsk({detail, storeData, items, now = new Date()}) {
   const ask = describeAsk(detail);
   if (!ask.supported) return [];
-  const matchIds = new Set(findMatchingAttestations(detail.searchDataKey, ask.issuerID, false, storeData).map(m => m.id));
+  // COLLECTION: an item answers when it holds ANY one search entry (it is that entry's record).
+  const matchIds = new Set(findMatchingAttestations(detail.searchDataKey, ask.issuerID, ask.collection, storeData).map(m => m.id));
   return items.filter(
     item => matchIds.has(item.id) && item.verified === true && !isExpired(item.card, now) && answersRequest(detail, item.entry?.data),
   );
@@ -595,8 +599,24 @@ export function itemsAnsweringAsk({detail, storeData, items, now = new Date()}) 
 // then says "no match" or "a field is missing").
 export const anyItemMatchesSearch = ({detail, storeData}) => {
   const ask = describeAsk(detail);
-  return ask.supported && findMatchingAttestations(detail.searchDataKey, ask.issuerID, false, storeData).length > 0;
+  return ask.supported && findMatchingAttestations(detail.searchDataKey, ask.issuerID, ask.collection, storeData).length > 0;
 };
+
+// COLLECTION (library meaning: one record per search entry): what goes out from the candidates of
+// the answering ID (shareCandidates). For each search entry, the first candidate that holds it, the
+// same default as one credential. An entry no candidate holds is left out (the requester asked for
+// what the person may have); an item that holds two entries goes out once. In the order of the
+// entries. Empty when no entry is held.
+export function collectionItems({detail, storeData, candidates}) {
+  const ask = describeAsk(detail);
+  const out = [];
+  for (const entry of detail?.searchDataKey || []) {
+    const ids = new Set(findMatchingAttestations([entry], ask.issuerID, false, storeData).map(m => m.id));
+    const item = (candidates || []).find(c => ids.has(c.id));
+    if (item && !out.includes(item)) out.push(item);
+  }
+  return out;
+}
 
 // Before Send: the issuer signature of the stored item that is about to go out. verify(signatureData)
 // is the network check (issuerSignature.js); it throws when it cannot run. False when the signed hash
@@ -654,11 +674,16 @@ export function buildShareDetail({detail, storedHex}) {
   return new DataResponseOrdinalVDXFObject({data: new DataResponseDetails({requestID: detail.requestID, data})});
 }
 
-export function buildShareResponse({request, storedHex, systemID, identityID}) {
+// storedHex: the one stored item. storedHexes: COLLECTION, one DataResponse per item, in this order.
+export function buildShareResponse({request, storedHex, storedHexes, systemID, identityID}) {
   const {ensureGenericResponseSigner} = require('../../utils/deeplink/genericResponse/ensureGenericResponseSigner');
+  const detail = userDataDetailOf(request);
+  const hexes = storedHexes ?? [storedHex];
+  // Several records only for COLLECTION; FULL_DATA and PARTIAL_DATA answer with exactly one.
+  if (!hexes.length || (hexes.length > 1 && !isCollectionAsk(detail))) throw new Error('ValuMe cannot answer this request.');
   const response = new GenericResponse();
   if (request.isTestnet()) response.setIsTestnet();
-  response.details = [buildShareDetail({detail: userDataDetailOf(request), storedHex})];
+  response.details = hexes.map(h => buildShareDetail({detail, storedHex: h}));
   ensureGenericResponseSigner({response, systemID, identityID});
   response.setFlags();
   return response;
