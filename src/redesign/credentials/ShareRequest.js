@@ -30,6 +30,7 @@ import {
   anyItemMatchesSearch,
   assertResponseDestination,
   buildShareResponse,
+  collectionItems,
   confirmSentence,
   criterionSentence,
   deliverShareResponse,
@@ -532,19 +533,32 @@ export default function ShareRequest({navigation, route}) {
   useEffect(() => {
     if (candidatesLoaded && !candidates.some(c => c.id === chosenId)) setChosenId(candidates[0]?.id ?? null);
   }, [candidatesLoaded, candidates, chosenId]);
+  // COLLECTION (one record per search entry): every record that goes out, chosen by the wallet
+  // (collectionItems: the first candidate of each entry), and none to pick.
+  const collection = !!ask?.collection;
+  const collected = useMemo(() => (collection && detail ? collectionItems({detail, storeData, candidates}) : []), [collection, detail, storeData, candidates]);
   // The same in the render: the first match until the effect above has stored it.
-  const chosen = candidates.find(c => c.id === chosenId) ?? candidates[0] ?? null;
+  const chosen = collection ? collected[0] ?? null : candidates.find(c => c.id === chosenId) ?? candidates[0] ?? null;
+  // The items that leave the wallet: the chosen one, or (COLLECTION) all collected records.
+  const outgoing = useMemo(() => (collection ? collected : chosen ? [chosen] : []), [collection, collected, chosen]);
   const sentFields = useMemo(() => {
     try {
-      return chosen && detail ? sharedFields(detail, chosen.entry.data) : [];
+      if (!detail || !outgoing.length) return [];
+      if (outgoing.length === 1) return sharedFields(detail, outgoing[0].entry.data);
+      // Several records: a field is keyed by its record too, so the same field of two records is two rows.
+      return outgoing.flatMap(o => sharedFields(detail, o.entry.data).map(f => ({...f, key: `${o.id}:${f.key}`})));
     } catch (e) {
       return [];
     }
-  }, [chosen, detail]);
+  }, [outgoing, detail]);
   // "All fields": the salt row shows only when every field of the answer carries its own salt.
-  const saltNote = useMemo(() => !!chosen && !!detail && sentLeavesCarrySalts(detail, chosen.entry.data), [chosen, detail]);
+  const saltNote = useMemo(() => !!detail && outgoing.length > 0 && outgoing.every(o => sentLeavesCarrySalts(detail, o.entry.data)), [outgoing, detail]);
   // And the key data row: only when fields of the answer carry key data from the issuer.
-  const keyNote = useMemo(() => (chosen && detail ? keyDataNote(sentLeavesKeyData(detail, chosen.entry.data)) : null), [chosen, detail]);
+  const keyNote = useMemo(() => {
+    if (!detail || !outgoing.length) return null;
+    const each = outgoing.map(o => sentLeavesKeyData(detail, o.entry.data));
+    return keyDataNote({count: each.reduce((n, k) => n + k.count, 0), kinds: [...new Set(each.flatMap(k => k.kinds))]});
+  }, [outgoing, detail]);
   const destination = useMemo(() => (request ? describeDestination(request) : null), [request]);
   // A request without a response address: the wallet only signs, nothing is sent.
   const signOnly = destination?.kind === 'none';
@@ -564,9 +578,9 @@ export default function ShareRequest({navigation, route}) {
   };
   const kindWord = chosen?.card.kind === 'pass' ? 'pass' : 'credential';
   const partial = !!ask?.partial;
-  // The item the user reviews: the chosen one until the confirm sheet opens, then fixed.
-  const reviewedRef = useRef(null);
-  if (!confirm) reviewedRef.current = chosen ? {id: chosen.id, data: chosen.entry?.data} : null;
+  // The items the user reviews: the outgoing ones until the confirm sheet opens, then fixed.
+  const reviewedRef = useRef([]);
+  if (!confirm) reviewedRef.current = outgoing.map(o => ({id: o.id, data: o.entry?.data}));
 
   const close = () => navigation.goBack();
   const decline = () => {
@@ -575,12 +589,17 @@ export default function ShareRequest({navigation, route}) {
   };
 
   const doSend = async () => {
-    if (!chosen || !identity) return;
-    // Only the reviewed item, as the store holds it now (read without an error, of the current store
-    // text): if it changed or is gone, or the store is being read again, nothing is sent.
+    if (!outgoing.length || !identity) return;
+    // Only the reviewed items, as the store holds them now (read without an error, of the current
+    // store text): if one changed or is gone, or the store is being read again, nothing is sent.
     const reviewed = reviewedRef.current;
-    const item = stored.loaded && stored.current && !stored.error ? stored.items.find(i => i.id === reviewed?.id) : null;
-    if (!item || item.entry?.data !== reviewed.data || chosen.id !== reviewed.id) {
+    const storeReady = stored.loaded && stored.current && !stored.error;
+    const items = reviewed.map(r => (storeReady ? stored.items.find(i => i.id === r.id) ?? null : null));
+    const unchanged =
+      reviewed.length > 0 &&
+      reviewed.length === outgoing.length &&
+      items.every((item, k) => item && item.entry?.data === reviewed[k].data && outgoing[k].id === reviewed[k].id);
+    if (!unchanged) {
       setConfirm(false);
       setSend({phase: 'idle', error: `This ${kindWord} changed or was removed. Nothing was sent.`});
       return;
@@ -602,7 +621,7 @@ export default function ShareRequest({navigation, route}) {
     }
     // Checked again at Send: the item can expire while the sheet is open, and it goes out only under
     // the ID it was issued to.
-    if (!shareableBy(item, identity.iAddress, new Date(), names.map)) {
+    if (!items.every(item => shareableBy(item, identity.iAddress, new Date(), names.map))) {
       setConfirm(false);
       setSend({phase: 'idle', error: `This ${kindWord} has expired or is not for ${identity.name}. Nothing was sent.`});
       return;
@@ -626,17 +645,20 @@ export default function ShareRequest({navigation, route}) {
       // The issuer signature of the item that goes out, checked now: an item stored by the old
       // screens may never have had it checked. Its own limit (CHECK_TIME_LIMIT_MS, 20 s) ends inside
       // the deadline of the Send; a late result of the check is ignored.
-      let signed;
-      try {
-        signed = await withTimeLimit(issuerSignsStoredItem(item.entry.data, verifyIssuerSignature));
-      } catch (e) {
-        throw new Error(`ValuMe could not check the issuer signature of this ${kindWord}. Check your connection and try again. Nothing was sent.`);
+      // Every item that goes out (COLLECTION: each record), in turn.
+      for (const item of items) {
+        let signed;
+        try {
+          signed = await withTimeLimit(issuerSignsStoredItem(item.entry.data, verifyIssuerSignature));
+        } catch (e) {
+          throw new Error(`ValuMe could not check the issuer signature of this ${kindWord}. Check your connection and try again. Nothing was sent.`);
+        }
+        assertActive();
+        if (!signed) throw new Error(`The issuer signature of this ${kindWord} does not verify. Nothing was sent.`);
       }
-      assertActive();
-      if (!signed) throw new Error(`The issuer signature of this ${kindWord} does not verify. Nothing was sent.`);
       const response = buildShareResponse({
         request,
-        storedHex: item.entry.data,
+        ...(collection ? {storedHexes: items.map(i => i.entry.data)} : {storedHex: items[0].entry.data}),
         systemID: coinObj.system_id,
         identityID: identity.iAddress,
       });
@@ -645,7 +667,7 @@ export default function ShareRequest({navigation, route}) {
       setConfirm(false);
       setSend({phase: 'done', delivered, count: sentFields.length});
       // One change: the Activity row, the answered mark and the end of the open request.
-      rememberShare(hex, check.requester, delivered === 'none', item.card?.name, owner);
+      rememberShare(hex, check.requester, delivered === 'none', items.length > 1 ? itemName : items[0].card?.name, owner);
     } catch (e) {
       if (!mounted.current) return;
       // The confirm sheet closes so the error shows; the request stays open.
@@ -714,7 +736,8 @@ export default function ShareRequest({navigation, route}) {
     </Text>
   ) : null;
 
-  const itemName = chosen?.card.name ?? null;
+  // Several records (COLLECTION): named by their number.
+  const itemName = outgoing.length > 1 ? `${outgoing.length} credentials` : chosen?.card.name ?? null;
   // The heading says what is asked ("Request: Proof of age"), the line under it who asks (Figma
   // "Share Request"; the request data has no title or reason of the requester, so the wallet writes
   // it).
@@ -728,7 +751,7 @@ export default function ShareRequest({navigation, route}) {
       <SheetButton second alone={!check.retry} label="Close" onPress={decline} testID="share-close-blocked" />
     </>
   );
-  const confirmAction = loading || blocked ? null : {label: 'Continue', onPress: () => setConfirm(true), disabled: !chosen || !identity, testID: 'share-continue'};
+  const confirmAction = loading || blocked ? null : {label: 'Continue', onPress: () => setConfirm(true), disabled: !outgoing.length || !identity, testID: 'share-continue'};
   const pickIdentity = key => {
     userPicked.current = true;
     setIdentityKey(key);
@@ -767,7 +790,7 @@ export default function ShareRequest({navigation, route}) {
 
   // A page one level down needs what it shows: the request checked (Requester), an item chosen (All
   // fields). Else the first page shows.
-  const pageReady = name => name === 'main' || (ready && (name === 'requester' || !!chosen));
+  const pageReady = name => name === 'main' || (ready && (name === 'requester' || outgoing.length > 0));
   const shownView = pageReady(view) ? view : 'main';
   useEffect(() => {
     if (shownView !== view) setView(shownView);
@@ -807,7 +830,7 @@ export default function ShareRequest({navigation, route}) {
       ) : null}
       {/* Nothing matches (or the request is refused): what the request searched for and asked. With a
           match, the credential row and the field rows below say it once. */}
-      {ready && !chosen && !loading ? (
+      {ready && !outgoing.length && !loading ? (
         <View style={styles.group}>
           {ask.criteria
             .filter(c => c.text != null)
@@ -842,13 +865,14 @@ export default function ShareRequest({navigation, route}) {
           <ValuButton label="Try again" variant="subtle" onPress={stored.retry} testID="share-store-retry" />
         </View>
       ) : null}
-      {ready && !blocked && chosen ? (
+      {ready && !blocked && outgoing.length > 0 ? (
         <View style={styles.group}>
           {/* The credential as a small row (the thing that leaves the phone). One row per matching
-              item; with more than one, the selected row has a soft fill and a full outline. */}
-          {candidates.map(c => {
+              item; with more than one, the selected row has a soft fill and a full outline.
+              COLLECTION: one plain row per record that goes out, nothing to pick. */}
+          {(collection ? outgoing : candidates).map(c => {
             const selected = c.id === chosen?.id;
-            const pickable = candidates.length > 1;
+            const pickable = !collection && candidates.length > 1;
             const issuer = c.card.issuer ? `Issued by ${nameOf(c.card.issuer.iAddress, c.signatureData?.systemID, c.card.issuer.name)}` : '';
             return (
               <Pressable

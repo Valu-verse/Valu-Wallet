@@ -337,3 +337,60 @@ describe('Share Request sheet, partial data', () => {
     expect(tree.root.findAll(n => n.props.testID === 'share-confirm' && n.props.visible).length).toBe(0);
   });
 });
+
+describe('Share Request sheet, collection', () => {
+  const {ATTESTATION_NAME, BigNumber, GenericResponse} = require('verus-typescript-primitives');
+  const TITLE = 'UK passport (test)';
+  const byTitle = title => ({[ATTESTATION_NAME.vdxfid]: Buffer.from(title, 'utf8')});
+  // The lab request as a COLLECTION: one whole record per search entry, no single fields.
+  const askCollection = searchDataKey => {
+    const request = askRequest();
+    const lab = request.details.find(d => d instanceof UserDataRequestOrdinalVDXFObject).data;
+    request.details = [
+      new UserDataRequestOrdinalVDXFObject({
+        data: new UserDataRequestDetails({
+          flags: new BigNumber(0),
+          requestType: UserDataRequestDetails.ATTESTATION,
+          dataType: UserDataRequestDetails.COLLECTION,
+          requestID: lab.requestID,
+          searchDataKey,
+        }),
+      }),
+    ];
+    return request;
+  };
+
+  beforeEach(() => {
+    jest.requireActual('../credentialRequests').clearRequests();
+    mockDeliver.mockReset();
+    mockDeliver.mockImplementation(() => Promise.resolve('post'));
+    mockVerifyIssuer.mockReset();
+    mockVerifyIssuer.mockImplementation(() => Promise.resolve({signed: true}));
+    mockDestination = null;
+  });
+
+  it('sends the records it holds, each whole, and leaves out an entry it does not hold', async () => {
+    const {tree} = await open(hexOf(askCollection([byTitle(TITLE), byTitle('A pass this wallet does not hold')])));
+    expect(find(tree, 'share-blocked')).toBeUndefined();
+    expect(textOf(tree)).toContain(TITLE);
+    await press(tree, 'share-continue');
+    await press(tree, 'share-send');
+    expect(mockVerifyIssuer).toHaveBeenCalledTimes(1);
+    expect(mockDeliver).toHaveBeenCalledTimes(1);
+    const back = new GenericResponse();
+    back.fromBuffer(mockDeliver.mock.calls[0][0].response.toBuffer(), 0);
+    expect(back.details).toHaveLength(1);
+    const uni = new VdxfUniValue();
+    uni.fromBuffer(Buffer.from(back.details[0].data.data.objectdata));
+    const mmr = uni.values.find(v => v[MMRDescriptorKey.vdxfid])[MMRDescriptorKey.vdxfid];
+    // Whole: every leaf of the stored passport.
+    expect(mmr.dataDescriptors.length).toBeGreaterThan(5);
+    expect(find(tree, 'share-done')).toBeTruthy();
+  });
+
+  it('refuses when no entry is held', async () => {
+    const {tree} = await open(hexOf(askCollection([byTitle('A pass this wallet does not hold')])));
+    expect(find(tree, 'share-blocked')).toBeTruthy();
+    expect(mockDeliver).not.toHaveBeenCalled();
+  });
+});

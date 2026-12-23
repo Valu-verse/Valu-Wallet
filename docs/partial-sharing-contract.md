@@ -1,4 +1,14 @@
-# Partial sharing contract (wallet and credential lab), v1.5, 2026-12-11
+# Partial sharing contract (wallet and credential lab), v1.6, 2026-12-23
+
+v1.6: `COLLECTION` (3) is answered **[lib, ours]**: one whole record per search entry (the library's meaning;
+upstream Verus Mobile matched any entry and sent the first match only). For each entry the wallet takes the
+first stored item that holds it (the same default as one credential); an entry it holds nothing for is left
+out, an item that holds two entries is sent once, and the response has one DataResponse per record, in the
+order of the entries, each as a `FULL_DATA` answer. No `requestedKeys` (like `FULL_DATA`). Nothing to pick on
+the sheet: it lists every record that goes out, and "All fields" lists every field of all of them. Every
+record passes the same checks at Send (stored bytes unchanged, issued to the answering ID, not expired,
+issuer signature). Refused when no entry is held. Valu forms ask this way: a pass plus up to 10 claims in
+one QR code.
 
 v1.5 (after the fourth Codex review): to split a credential, the issuer signature record must have exactly one
 65-byte signature entry (the record cannot drop an entry; the wallet checks that entry at Send), `hashType` 1
@@ -42,10 +52,10 @@ constraints), plus exactly one `UserDataRequestDetails`:
 | Field | Value |
 |---|---|
 | `requestType` | `ATTESTATION` (1) for a stored signed credential/pass **[lib, spec 9.1]**. `CREDENTIAL` (3) is accepted with the same meaning **[spec 9.2, PR #1]**. `CLAIM` (2): refused **[ours]**: the wallet stores no claims (the spec allows it). |
-| `dataType` | `FULL_DATA` (1) or `PARTIAL_DATA` (2) **[lib]**. `COLLECTION` (3): refused for now **[ours]**. |
+| `dataType` | `FULL_DATA` (1), `PARTIAL_DATA` (2) or `COLLECTION` (3) **[lib]**. `COLLECTION`: one whole record per search entry (v1.6). |
 | `searchDataKey` | 1 or more `{<VDXF key i-address>: Buffer}` **[lib]**. Empty Buffer = the credential has this key, any value. Non-empty = the UTF-8 leaf text, e.g. `{ATTESTATION_NAME: "Valu Proof of Humanity"}` **[spec 5, 9.1]** (see 2). |
 | `searchDataKeyHashType` | Default SHA256 (5) **[lib]**. Used only for hashed search values (see 2). |
-| `requestedKeys` | `PARTIAL_DATA`: 1 or more key i-addresses, no duplicates, required **[lib: FLAG_HAS_REQUESTED_KEYS]**. `FULL_DATA`: must be absent **[ours]**. |
+| `requestedKeys` | `PARTIAL_DATA`: 1 or more key i-addresses, no duplicates, required **[lib: FLAG_HAS_REQUESTED_KEYS]**. `FULL_DATA` and `COLLECTION`: must be absent **[ours]**. |
 | `signer` | Optional i-address: the issuer that must have signed the credential **[lib]**, **[VM: requestedSigner.js]**. It is not the answering ID. |
 | `requestID` | Should be set **[lib: optional]**: the DataResponse copies it. Without it the response's requestHash still binds the answer. |
 | `encryptResponseToAddress` (envelope) | Required Sapling address **[VM: userDataRequestValidator.js]**. |
@@ -106,7 +116,7 @@ UserDataRequest's `requestID`; `data` = `DataDescriptor{objectdata: VdxfUniValue
   hidden field with few values (for example `over18`: "true" or "false") and find it in the vector: the hidden
   value leaks. The wallet refuses only what it can see: a missing, short or reused salt.
 - Never: a leaf that was not requested, a search-key leaf that was not requested, the stored item's cached
-  display data, or a second credential.
+  display data, or a second credential (`COLLECTION` aside: one record per search entry, v1.6).
 
 ## 4. How the verifier checks a partial response
 
@@ -125,7 +135,7 @@ UserDataRequest's `requestID`; `data` = `DataDescriptor{objectdata: VdxfUniValue
 ## 5. What the wallet refuses (sheet shows the reason, nothing is signed)
 
 Unsigned request; request signature that does not verify (existing envelope validator); wrong network;
-`CLAIM`; `COLLECTION`; `PARTIAL_DATA` without requested keys; `FULL_DATA` with requested keys; duplicate or
+`CLAIM`; `COLLECTION` with requested keys or with no entry held; `PARTIAL_DATA` without requested keys; `FULL_DATA` with requested keys; duplicate or
 invalid requested keys; a search value that is not readable UTF-8 text; a `requestID` that is not an
 i-address; a POST response address that is not HTTPS (before the confirm step); no encryption address; more
 than one UserDataRequest or other details mixed in (PR #1 rule). At Send: an issuer signature that does not
